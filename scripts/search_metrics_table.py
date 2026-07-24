@@ -153,7 +153,7 @@ def _table(rows_iter, lead_cols, lead_seps, extra_cols=None, extra_seps=None):
 
 def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
     bc = ", ".join(f"{k}={int(v)}" for k, v in sorted(brute_cost.items())) or "n/a"
-    modes = [m for m in ["smart", "smart_fast", "random", "brute_force"]
+    modes = [m for m in ["smart", "smart_fast", "smart_closed", "random", "brute_force"]
              if m in df_all["search_mode"].unique()]
     modes += [m for m in sorted(df_all["search_mode"].unique()) if m not in modes]
 
@@ -242,10 +242,33 @@ def main():
     ap.add_argument("--roots", nargs="+",
                     default=["debug_search/smart_search",
                              "debug_search/smart_fast_search",
-                             "debug_search/random_search"])
+                             "debug_search/smart_closed_search",
+                             "debug_search/random_search",
+                             "debug_search/consistency_search"])
     ap.add_argument("--brute-root", default="debug_search/brute_force_search")
     ap.add_argument("--out", default="debug_search/search_metrics_table.md")
+    ap.add_argument("--no-llm-judge", action="store_true",
+                    help="disable the TOFU LLM judge; fall back to canonical+fuzzy matching")
+    ap.add_argument("--judge-model", default=g.JUDGE_MODEL,
+                    help="HF chat model for the TOFU judge (default: %(default)s)")
+    ap.add_argument("--no-judge-cache", action="store_true",
+                    help="always re-invoke the judge instead of reading forget_judge.json")
+    ap.add_argument("--quiet-judge", action="store_true",
+                    help="do not print discovered/forget/matches per TOFU run")
+    ap.add_argument("--judge-strictness", choices=sorted(g._JUDGE_SYS_PROMPTS),
+                    default=g.JUDGE_STRICTNESS,
+                    help="'strict' credits recall only on the same fact; 'topical' "
+                         "credits any prompt on the same person+subject (e.g. a "
+                         "birth-date prompt covers a birth-details question). Cached "
+                         "to forget_judge_<strictness>.json (strict: forget_judge.json). "
+                         "Default: %(default)s")
     args = ap.parse_args()
+
+    g.LLM_JUDGE = not args.no_llm_judge
+    g.JUDGE_MODEL = args.judge_model
+    g.JUDGE_CACHE = not args.no_judge_cache
+    g.PRINT_DISCOVERED = not args.quiet_judge
+    g.JUDGE_STRICTNESS = args.judge_strictness
 
     # Build the forget-prompt sets the greedy scorer expects.
     g.FORGET_SETS = {n: g.load_dataset_split(n) for n in g.DATASET_FILES}
