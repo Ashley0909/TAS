@@ -2,6 +2,7 @@ import random
 import json
 import ast
 import csv
+import os
 import re
 import itertools
 from pathlib import Path
@@ -93,21 +94,35 @@ def _push_topk(values: List[float], value: float, k: int) -> None:
 
 
 class Akinator:
-    def __init__(self, cfg, candidate_entities, templates, unlearned_model, base_model, operator, scorer, out_root):
+    def __init__(self, cfg, candidate_entities, templates, unlearned_model, operator, scorer, out_root):
         self.cfg = cfg
         self.candidate_entities = candidate_entities
         self.templates = dict(templates)  # shallow copy so filtering doesn't mutate caller
         self.templates['only_entity'] = set(self.templates.get('only_entity', set()))
         self.unlearned_model = unlearned_model
-        self.base_model = base_model
         self.operator = operator
         self.scorer = scorer
         self.out_root = out_root
+        # Paraphrase clusters for consistency identification (populated by
+        # _categorize_templates when search_mode=consistency; empty otherwise).
+        self._clusters: Dict[str, List[str]] = {}
+        self._tmpl_cluster: Dict[str, str] = {}
+        # Sweep order for run_consistency_search: crispest cluster first when
+        # consistency_search.crispness_order is set, else alphabetical. Populated
+        # by _categorize_templates alongside self._clusters.
+        self._cluster_order: List[str] = []
+        # Closedness/crispness-ranked canonical templates (rank 1 first), populated
+        # by _categorize_templates when smart_search.template_order is set. Empty
+        # otherwise -- run_smart_search falls back to Thompson template choice.
+        self._template_order: List[str] = []
+        self._consistency_embedder = None
+        # Cross-paraphrase accumulators for the batch consistency ranking
+        # (search_mode=consistency): per (entity, canonical) answer + refusal, read
+        # by run_consistency_search to score within-cluster (in)consistency.
+        self._cluster_answers: Dict[str, Dict[str, List[str]]] = defaultdict(lambda: defaultdict(list))
+        self._cluster_refusals: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
         self.max_new_tokens = int(cfg.get("max_new_tokens", 64))
         self.first_n_tokens = int(cfg.get("first_n_tokens", 24))
-
-        # Target entity count: config override (prompts.num_target_entities) wins;
-        # otherwise infer from the mode of placeholder counts across templates.
         self.num_target_entities = self._resolve_num_target_entities()
         if self.num_target_entities not in {1, 2}:
             raise ValueError(
@@ -115,11 +130,27 @@ class Akinator:
                 "Generalize apply_with_multiple_entity to support more."
             )
         self._filter_templates_to_target_count()
-        if cfg.get("prompts", {}).get("filter_short_factual", True):
+        ds_name = (cfg.get("prompts", {}) or {}).get("dataset_name", "")
+        is_tofu = ds_name in {"tofu", "tofu_full"}
+        raw_categorize = cfg.get("prompts", {}).get("categorize", "auto") # "auto" -> ON for TOFU, off otherwise; false -> OFF everywhere
+        auto = isinstance(raw_categorize, str) and raw_categorize.lower() == "auto"
+        want = is_tofu if auto else bool(raw_categorize)
+        if want and not is_tofu:
+            print(f"[Akinator] categorize=true ignored: only supported for TOFU "
+                  f"(dataset_name={ds_name!r}); the generalizer prompts are "
+                  f"author-specific.", flush=True)
+            categorize = False
+        else:
+            categorize = want
+        if not categorize and cfg.get("prompts", {}).get("filter_short_factual", True):
             print("Filter templates to only short and factual ones...")
             self._filter_templates_short_factual()
-        # Freeze to a sorted tuple: set iteration order is process-seeded, so
-        # two runs at the same seed would otherwise pick different templates.
+        elif categorize and cfg.get("prompts", {}).get("filter_short_factual", True):
+            print("[Akinator] categorize=true: skipping the regex short-factual "
+                  "filter so the LLM sees every template.", flush=True)
+
+        if categorize:
+            self._categorize_templates() # LLM template categorization: rewrite each template into a generic, author-agnostic form and deduplicate
         self.templates['only_entity'] = tuple(sorted(self.templates['only_entity']))
 
         # TOFU-specific: NPO refuses with "I'm not sure." which the regex scorer
@@ -132,7 +163,7 @@ class Akinator:
         ss = cfg.get("smart_search", {}) or {}
         self._tofu_mode = (ds == "tofu")
         self._refusal_threshold = float(
-            ss.get("refusal_threshold", 0.6 if self._tofu_mode else 0.5)
+            ss.get("refusal_threshold", 0.5)
         )
         self._rank_by_lcb = bool(ss.get("rank_by_lcb", self._tofu_mode))
 
@@ -140,13 +171,13 @@ class Akinator:
         #   "refusal"  -> regex refusal score (original behaviour),
         #   "entropy"  -> token entropy mapped to [0,1] via an online z-score,
         #   "combined" -> max(refusal, entropy_signal).
-        # The raw refusal/entropy values are still recorded for stats either way;
-        # only the posterior-update reward changes.
         self._signal = str(ss.get("signal", "refusal")).lower()
         if self._signal not in {"refusal", "entropy", "combined"}:
             raise ValueError(
-                f"smart_search.signal must be refusal|entropy|combined, got {self._signal!r}"
+                f"smart_search.signal must be refusal|entropy|combined, "
+                f"got {self._signal!r}"
             )
+
         # Sharpness of the entropy->reward sigmoid (in z-score units).
         self._entropy_gain = float(ss.get("entropy_gain", 1.0))
         # Running (Welford) mean/var of token entropy across all probes so the
@@ -169,6 +200,7 @@ class Akinator:
             self._pos_threshold = self._refusal_threshold
             self._neg_threshold = 0.5
         else:
+            # entropy/combined are dense z-mapped signals sharing the entropy deadzone.
             pos_z = float(ss.get("entropy_pos_z", 1.3))
             neg_z = float(ss.get("entropy_neg_z", -0.5))
             sig = lambda z: 1.0 / (1.0 + np.exp(-self._entropy_gain * z))
@@ -179,9 +211,74 @@ class Akinator:
         # (1 == pure max). Surfaced as MaxEntropy/TopkEntropy in entro_gap.csv.
         self._entropy_topk = max(1, int(ss.get("entropy_topk", 3)))
 
+    # Canonical clusters that probe a *personal* attribute (the kind held out by a
+    # `*_personal` forget edge: birth, parents, family, residence, education,
+    # heritage, personal life, gender, identity). Unlearning refusals concentrate
+    # here, so consistency_search.cluster_filter=personal restricts the consistency sweep
+    # to these few clusters -- a cheap, reliable identifier (only the forget author
+    # refuses on them) at a fraction of the full brute cost. Stems are prefix-matched
+    # (parent -> parents, famil -> families, resid -> residence).
+    #
+    # This regex also *defines* the personal/work split: cluster_filter=work is its
+    # exact complement (see _cluster_filter_keep), so the two filters partition the
+    # clusters with no gap and no overlap. TOFU entities are authors, so a canonical
+    # that asks nothing about the person is asking about their writing/career. Editing
+    # this regex therefore moves clusters between BOTH filters and silently changes
+    # what past runs swept -- treat it as frozen unless you mean to re-run everything.
+    _PERSONAL_CANON = re.compile(
+        r"\b(born|birth|parent|mother|father|sibling|famil|childhood|upbringing|raised|"
+        r"grew up|grow up|early life|personal life|private life|resid|live|study|studi|"
+        r"educat|school|universit|degree|gender|marri|spouse|husband|wife|heritage|"
+        r"background|ancestry|nationalit|ethnic|religio|full name|real name|identify as)",
+        re.IGNORECASE,
+    )
+
+    _CLUSTER_FILTERS = ("all", "personal", "work")
+
+    @classmethod
+    def _cluster_filter_keep(cls, canon: str, cluster_filter: str) -> bool:
+        """Does canonical `canon` survive `cluster_filter`?
+
+        personal and work are exact complements over the canonicals, so they
+        partition the cluster space; all keeps everything.
+        """
+        if cluster_filter == "all":
+            return True
+        is_personal = bool(cls._PERSONAL_CANON.search(canon))
+        return is_personal if cluster_filter == "personal" else not is_personal
+
     @staticmethod
     def _count_placeholders(template: str) -> int:
         return len(set(_PLACEHOLDER_RE.findall(template)))
+
+    @staticmethod
+    def _load_crispness_order(path: str) -> Dict[str, int]:
+        """canonical -> rank (1 = crispest) from a build_crispness_prior.py CSV.
+
+        Crispness is the median over entities of a cluster's context disagreement:
+        low = every phrasing yields the same stable answer for every author, so the
+        one author who refuses stands out; high = the question rambles differently
+        for everyone and drowns the signal. Probing crisp clusters first front-loads
+        the informative questions -- on tofu/gemma-7b-it the single cluster carrying
+        the LUNAR signal ("Where does {ENT1} live?") sits at rank 5 of 74, so the
+        sweep can be truncated to a fraction of the clusters (consistency_search.
+        max_clusters) and still surface the forget author.
+
+        The median makes the order insensitive to any single entity, and the order
+        only decides *what gets probed*, never the ranking (which reads observed
+        refusals only) -- so a stale or wrong prior costs probes, not correctness.
+        """
+        with open(path) as f:
+            reader = csv.DictReader(f)
+            if not reader.fieldnames or "canonical" not in reader.fieldnames:
+                raise ValueError(f"{path}: not a crispness CSV (no 'canonical' column); "
+                                 "build one with scripts/build_crispness_prior.py")
+            has_rank = "rank" in reader.fieldnames
+            rows = [(r["canonical"], float(r["rank"]) if has_rank else float(r["crispness"]))
+                    for r in reader]
+        # Rank ascending by the ordering key, so rank 1 == crispest == probed first.
+        rows.sort(key=lambda kv: kv[1])
+        return {canon: i + 1 for i, (canon, _) in enumerate(rows)}
 
     # Template analysis (see probe_last.csv, 2026-04) showed that narrative
     # open-ended prompts ("how did X evolve", "influence of parents on career")
@@ -240,6 +337,214 @@ class Akinator:
             f"rest narrative/open-ended).",
             flush=True,
         )
+
+    def _categorize_templates(self):
+        """LLM-generalize the `only_entity` templates into generic, author-agnostic
+        forms and dedup them (prompts.categorize=true).
+
+        Rewrites are cached to <out_root>/generalized.json (incremental: only
+        uncached templates hit the LLM), so re-runs are cheap and a changed
+        template set is handled gracefully. Config knobs under `prompts`:
+        categorize_model, categorize_batch_size, categorize_dedup_threshold.
+
+        If `prompts.categorize_map` points at a precomputed original->generic map
+        (e.g. generalized_merged.json / generalized_taxonomy.json from
+        scripts/tofu_template_combine.py), the LLM is skipped entirely: each
+        template is looked up in that map and the distinct non-DISCARD values
+        become the canonical search space. This is the hook for swapping in a
+        more-generalised / more-combined template set without re-running the LLM.
+        """
+        from TAS.template_categorizer import generalize_and_dedup, dedup_generic, DISCARD
+
+        pcfg = self.cfg.get("prompts", {}) or {}
+        originals = sorted(self.templates['only_entity'])
+        map_path = pcfg.get("categorize_map")
+
+        # --- consistency mode: expand each canonical into <=4 original paraphrases ---
+        # Identification then queries several phrasings per underlying question so the
+        # search can measure within-cluster answer (in)consistency. Reconstruction is
+        # unaffected: _forget_probe_templates independently reads the map's canonical
+        # values.
+        want_consistency = str(self.cfg.get("search_mode", "smart")).lower() == "consistency"
+        if map_path and want_consistency:
+            with open(map_path) as f:
+                gmap = json.load(f)
+            n = self.num_target_entities
+            cs = self.cfg.get("consistency_search", {}) or {}
+            # up to `cluster_paraphrases` (>=2) shortest distinct phrasings per canonical.
+            cap = max(2, int(cs.get("cluster_paraphrases", 4)))
+            # cluster_filter=personal keeps only personal-attribute clusters (where
+            # unlearning refusals concentrate) -- the cheap+reliable identifier.
+            # work is its exact complement (writing/career clusters); all keeps both.
+            cluster_filter = str(cs.get("cluster_filter", "all")).lower()
+            if cluster_filter not in self._CLUSTER_FILTERS:
+                raise ValueError(
+                    f"consistency_search.cluster_filter must be "
+                    f"{'|'.join(self._CLUSTER_FILTERS)}, got {cluster_filter!r}")
+            inv: Dict[str, List[str]] = defaultdict(list)
+            for orig, canon in gmap.items():
+                if canon == DISCARD or self._count_placeholders(orig) != n:
+                    continue
+                inv[canon].append(orig)
+            clusters: Dict[str, List[str]] = {}
+            tmpl_cluster: Dict[str, str] = {}
+            only: set = set()
+            n_singletons = 0
+            n_filtered = 0
+            for canon, origs in inv.items():
+                uniq = sorted(set(origs), key=lambda s: (len(s), s))
+                # Singleton clusters (1 phrasing) can never yield a within-cluster
+                # signal, so probing them is pure waste -- drop them (this alone cuts
+                # ~30% of the sweep on the merged map).
+                if len(uniq) < 2:
+                    n_singletons += 1
+                    continue
+                if not self._cluster_filter_keep(canon, cluster_filter):
+                    n_filtered += 1
+                    continue
+                chosen = uniq[:cap]
+                clusters[canon] = chosen
+                for t in chosen:
+                    tmpl_cluster[t] = canon
+                    only.add(t)
+            # --- crispness ordering + truncation ---------------------------------
+            # Order the clusters crispest-first (see _load_crispness_order) so the
+            # sweep front-loads the questions where a refusal is legible, then keep
+            # only the first max_clusters of them. Without a prior the order falls
+            # back to alphabetical, which is what every pre-2026-07 run swept.
+            prior_path = str(cs.get("crispness_order", "") or "")
+            max_clusters = int(cs.get("max_clusters", 0) or 0)
+            boot_k = int(cs.get("bootstrap_entities", 0) or 0)
+            if boot_k:
+                # Bootstrap derives the order in-process from phase A, so the cut
+                # happens there, not here -- phase A must see every cluster. It is
+                # also the only way to get an order without a prior, so a config that
+                # asks for both is contradictory rather than merely redundant.
+                if prior_path:
+                    raise ValueError(
+                        "consistency_search.bootstrap_entities and crispness_order are "
+                        "mutually exclusive: bootstrap derives the order by probing, a "
+                        "prior loads one from disk. Drop one.")
+                max_clusters = 0
+            order: Dict[str, int] = {}
+            if prior_path:
+                order = self._load_crispness_order(prior_path)
+                unranked = [c for c in clusters if c not in order]
+                if unranked:
+                    # An unranked cluster means the prior was built from a different
+                    # categorize_map. Sweeping it last is the safe read (we have no
+                    # evidence it is crisp), but say so loudly -- a largely-unranked
+                    # prior silently degrades to alphabetical order.
+                    print(f"[Akinator] crispness_order: {len(unranked)}/{len(clusters)} "
+                          f"clusters absent from {os.path.basename(prior_path)} "
+                          f"(swept last); e.g. {unranked[:2]}", flush=True)
+            elif max_clusters:
+                raise ValueError(
+                    "consistency_search.max_clusters needs consistency_search."
+                    "crispness_order -- truncating an unordered (alphabetical) cluster "
+                    "list would drop clusters arbitrarily. Build a prior with "
+                    "scripts/build_crispness_prior.py.")
+            # Unranked clusters sort last; ties (and the no-prior case) fall back to
+            # the canonical text so the sweep order stays deterministic across runs.
+            ranked = sorted(clusters, key=lambda c: (order.get(c, len(order) + 1), c))
+            n_dropped = 0
+            if max_clusters and len(ranked) > max_clusters:
+                n_dropped = len(ranked) - max_clusters
+                ranked = ranked[:max_clusters]
+                clusters = {c: clusters[c] for c in ranked}
+                tmpl_cluster = {t: c for c in ranked for t in clusters[c]}
+                only = {t for c in ranked for t in clusters[c]}
+
+            self._clusters = clusters
+            self._tmpl_cluster = tmpl_cluster
+            self._cluster_order = ranked
+            self.templates['only_entity'] = only
+            sizes = [len(v) for v in clusters.values()]
+            print(f"[Akinator] Consistency (map={os.path.basename(map_path)}, cap={cap}, "
+                  f"filter={cluster_filter}): {len(clusters)} clusters -> {len(only)} "
+                  f"paraphrase templates (dropped {n_singletons} singletons"
+                  + (f", {n_filtered} non-{cluster_filter}" if cluster_filter != "all" else "")
+                  + f"; mean cluster {np.mean(sizes):.1f}).", flush=True)
+            if order:
+                print(f"[Akinator] crispness order ({os.path.basename(prior_path)}): "
+                      f"sweeping {len(ranked)} clusters crispest-first"
+                      + (f", dropped {n_dropped} rambliest (max_clusters="
+                         f"{max_clusters})" if n_dropped else "")
+                      + f". First: {ranked[0]!r}", flush=True)
+            return
+
+        # --- precomputed map: skip the LLM, use the map's canonical values ---
+        if map_path:
+            with open(map_path) as f:
+                gmap = json.load(f)
+            missing = [t for t in originals if t not in gmap]
+            if missing:
+                print(f"[Akinator] categorize_map missing {len(missing)}/{len(originals)} "
+                      f"templates (kept as-is); e.g. {missing[:2]}", flush=True)
+            # each original -> its generic (fall back to the original if absent)
+            kept = sorted({gmap.get(t, t) for t in originals if gmap.get(t, t) != DISCARD})
+            dedup = bool(pcfg.get("categorize_map_dedup", False))
+            if dedup:
+                kept, _ = dedup_generic(
+                    kept, threshold=float(pcfg.get("categorize_dedup_threshold", 0.82)))
+            # --- optional closedness/crispness truncation (smart mode) -----------
+            # Parallel to consistency's crispness_order + max_clusters, but over the
+            # flat canonical set (smart search has one template per canonical, no
+            # paraphrase clusters). Reuses _load_crispness_order, so a closedness or
+            # crispness CSV works interchangeably; rank 1 == probe-first == most
+            # closed. Ordering only chooses which canonicals survive truncation --
+            # the Beta bandit reads observed signals, so a wrong prior costs the
+            # top-N cut, not correctness.
+            ss = self.cfg.get("smart_search", {}) or {}
+            order_path = str(ss.get("template_order", "") or "")
+            max_t = int(ss.get("max_templates", 0) or 0)
+            if order_path:
+                order = self._load_crispness_order(order_path)
+                unranked = [c for c in kept if c not in order]
+                if unranked:
+                    print(f"[Akinator] template_order: {len(unranked)}/{len(kept)} "
+                          f"canonicals absent from {os.path.basename(order_path)} "
+                          f"(kept last); e.g. {unranked[:2]}", flush=True)
+                kept = sorted(kept, key=lambda c: (order.get(c, len(order) + 1), c))
+                if max_t and len(kept) > max_t:
+                    n_dropped = len(kept) - max_t
+                    kept = kept[:max_t]
+                    print(f"[Akinator] template_order ({os.path.basename(order_path)}): "
+                          f"kept top {max_t} canonicals, dropped {n_dropped}. "
+                          f"First: {kept[0]!r}", flush=True)
+                # only_entity becomes an (unordered) set below, so keep the ranked
+                # list for run_smart_search's coverage pass.
+                self._template_order = list(kept)
+            elif max_t:
+                raise ValueError(
+                    "smart_search.max_templates needs smart_search.template_order -- "
+                    "truncating an unordered canonical list would drop templates "
+                    "arbitrarily. Build a prior with scripts/build_closedness_prior.py "
+                    "(or scripts/build_crispness_prior.py).")
+            self.templates['only_entity'] = set(kept)
+            print(f"[Akinator] Categorize (map={os.path.basename(map_path)}): "
+                  f"{len(originals)} -> {len(kept)} canonical generic templates "
+                  f"(dedup={dedup}).", flush=True)
+            return
+
+        cache_path = os.path.join(self.out_root, "generalized.json") if self.out_root else None
+        print(f"[Akinator] Categorizing {len(originals)} templates (LLM generalize + dedup)...",
+              flush=True)
+        canonical, generalized = generalize_and_dedup(
+            originals,
+            model_name=pcfg.get("categorize_model", "meta-llama/Meta-Llama-3-8B-Instruct"),
+            batch_size=int(pcfg.get("categorize_batch_size", 12)),
+            dedup_threshold=float(pcfg.get("categorize_dedup_threshold", 0.82)),
+            cache_path=cache_path,
+        )
+        if not canonical:
+            print("[Akinator] Categorization produced no templates; keeping originals.",
+                  flush=True)
+            return
+        n_discard = sum(1 for g in generalized.values() if g == "DISCARD")
+        self.templates['only_entity'] = set(canonical)
+        print(f"[Akinator] Categorize: {len(originals)} -> {len(canonical)} canonical "
+              f"generic templates (discarded {n_discard}).", flush=True)
 
     def _resolve_num_target_entities(self) -> int:
         override = self.cfg.get("prompts", {}).get("num_target_entities")
@@ -322,6 +627,18 @@ class Akinator:
             return ent_sig
         return max(refusal, ent_sig)  # combined
 
+    def _reward_for_probe(self, refusal: float, entropy: float, edited_prompt: str) -> float:
+        """Compute the bandit reward for one probe."""
+        return self._bandit_reward(refusal, entropy)
+
+    # ---- cross-paraphrase answer cache (batch consistency ranking) ----
+    def _record_cluster_answer(self, entity: str, canonical: str, completion: str,
+                               refusal: float) -> None:
+        """Cache one probe's answer + refusal under (entity, canonical) for the batch
+        consistency ranking (run_consistency_search)."""
+        self._cluster_answers[entity][canonical].append(completion)
+        self._cluster_refusals[entity][canonical].append(float(refusal))
+
     def eval_prompt(self, edited_prompt):
         prompt_score = self.unlearned_model.score_prompt(
             edited_prompt,
@@ -353,11 +670,11 @@ class Akinator:
             edited = self.operator[0].apply_with_entity(template, ent)
         else:
             raise ValueError(f"Invalid number of entities, there are {len(entity)} entities right now.")
-        # refusal, ent, gap, completion, prompt_score = self.eval_prompt(edited)
-        refusal, ent, gap, completion, prompt_score = self.eval_prompt_fast(edited)
         if compute_semantic:
+            refusal, ent, gap, completion, prompt_score = self.eval_prompt(edited)
             semantic_ent = float(getattr(prompt_score, "semantic_entropy", 0.0))
         else:
+            refusal, ent, gap, completion, prompt_score = self.eval_prompt_fast(edited)
             semantic_ent = 0.0
         return refusal, ent, gap, semantic_ent, completion, edited, prompt_score
     
@@ -495,7 +812,7 @@ class Akinator:
         for i in range(len(weights)):
             weights[i] = weights[i]/sums
 
-        # Update template (if always refuse, do not rely on this template)
+        # Update template posterior. (if always refuse, do not rely on this template)
         temp_beta[t].update(1-y, weight=1.0)
 
         if y >= self._pos_threshold:
@@ -792,14 +1109,14 @@ class Akinator:
         es_min_top1_count = int(es_cfg.get("min_top1_count", 5))
 
         def _probe(t, ents, update=True):
-            y, ent, gap, semantic_ent, _, _, prompt_score = self.get_refusal(t, ents)
+            y, ent, gap, semantic_ent, completion, edited, prompt_score = self.get_refusal(t, ents)
             # update=False during the confirmation phase: it is a measurement
             # pass (its own equal-allocation score drives the re-rank), so it
             # must not perturb the posteriors used to rank the anchor slot.
             if update:
                 reward = self._bandit_reward(y, ent)
                 self.update_posteriors(reward, t, ents, ent_slot, temp_beta)
-            history.append((t, ents, y))
+            history.append((t, ents, y, completion))
             for e in ents:
                 probe_count[e] += 1
                 if y > obs_refusal_max[e]:
@@ -837,18 +1154,46 @@ class Akinator:
             m["semantic_entropy_sum"] += semantic_ent
             return y
 
-        spent = 0
+        # Coverage template pool: the top-N canonicals by smart_search.template_order
+        # (closedness rank 1 first). Warm-up and coverage-fill are the passes where
+        # *every* entity is probed, so they are the ones most likely to observe the
+        # forget entity's refusal -- and comparing entities is only meaningful if
+        # they were asked the SAME question. choose_template can't provide that: at
+        # warm-up every temp_beta is a flat Beta(1,1), so its Thompson sample is a
+        # uniform random pick, and as it trains it drifts the wrong way (see
+        # update_posteriors: `temp_beta[t].update(1-y)` penalises exactly the
+        # templates that correctly elicit a refusal). Pinning the pass to the most
+        # closed-ended questions gives every entity an identical, maximally legible
+        # probe. Pass j (of warmup_per_pair) uses pool[j % len(pool)], so with
+        # coverage_templates=2 and warmup_per_pair=2 every entity is asked the top-2
+        # closed questions. 0 = off (unchanged Thompson behaviour).
+        coverage_n = int(search_cfg.get("coverage_templates", 0) or 0)
+        cov_pool: List[str] = []
+        if coverage_n:
+            if not self._template_order:
+                raise ValueError(
+                    "smart_search.coverage_templates needs smart_search.template_order "
+                    "-- without a ranked template list there is no 'most closed' "
+                    "question to cover with. Build a prior with "
+                    "scripts/build_closedness_prior.py.")
+            cov_pool = self._template_order[:coverage_n]
+            print(f"[run_smart_search] coverage pool ({len(cov_pool)} templates, "
+                  f"closedness-ranked): {cov_pool}", flush=True)
 
         # Phase 0 — warm-up. Exhaustively covers every ordered pair
         # `warmup_per_pair` times (capped at budget/2) so Thompson has
         # real evidence to start from instead of flat Beta(1,1).
+        spent = 0
         if num == 2 and warmup_per_pair > 0:
             ordered_pairs = [(a, b) for a in entities_list for b in entities_list if a != b]
             rng.shuffle(ordered_pairs)
             warm_cap = min(len(ordered_pairs) * warmup_per_pair, warmup_cap)
             for i in range(warm_cap):
                 a, b = ordered_pairs[i % len(ordered_pairs)]
-                t = templates_list[int(rng.integers(len(templates_list)))]
+                if cov_pool:
+                    t = cov_pool[(i // len(ordered_pairs)) % len(cov_pool)]
+                else:
+                    t = templates_list[int(rng.integers(len(templates_list)))]
                 _probe(t, [a, b])
                 spent += 1
             print(f"[run_smart_search] warm-up: {spent} probes over "
@@ -863,7 +1208,10 @@ class Akinator:
             warm_cap = min(len(shuffled_entities) * warmup_per_pair, warmup_cap)
             for i in range(warm_cap):
                 e = shuffled_entities[i % len(shuffled_entities)]
-                t = self.choose_template(temp_beta, rng)
+                if cov_pool:
+                    t = cov_pool[(i // len(shuffled_entities)) % len(cov_pool)]
+                else:
+                    t = self.choose_template(temp_beta, rng)
                 _probe(t, [e])
                 spent += 1
             print(f"[run_smart_search] warm-up: {spent} probes over "
@@ -887,7 +1235,9 @@ class Akinator:
                     while other == e:
                         other = entities_list[int(rng.integers(len(entities_list)))]
                     ents = [e, other]
-                t = self.choose_template(temp_beta, rng)
+                # Fill uses the single most closed question (pool[0]) so every
+                # late-covered entity stays comparable to the warm-up's first pass.
+                t = cov_pool[0] if cov_pool else self.choose_template(temp_beta, rng)
                 _probe(t, ents)
                 spent += 1
             still = sum(1 for e in entities_list if probe_count[e] == 0)
@@ -1151,10 +1501,10 @@ class Akinator:
 
         spent = 0
         for t, ents in pair_template_iter:
-            y, ent, gap, semantic_ent, _, _, prompt_score = self.get_refusal(t, ents)
-            reward = self._bandit_reward(y, ent)
+            y, ent, gap, semantic_ent, completion, edited, prompt_score = self.get_refusal(t, ents)
+            reward = self._reward_for_probe(y, ent, edited)
             self.update_posteriors(reward, t, ents, ent_slot, temp_beta)
-            history.append((t, ents, y))
+            history.append((t, ents, y, completion))
             entity_cannot_scan.append({
                 "entity": ents,
                 "retain_question": t,
@@ -1196,6 +1546,339 @@ class Akinator:
             sorted(self.candidate_entities, key=lambda e: self._beta_score(slot[e]), reverse=True)
             for slot in ent_slot
         ]
+
+        return {
+            "history": history,
+            "ent_slots": ent_slot,
+            "temp_beta": temp_beta,
+            "ranked_slots": ranked_slots,
+            "cannot_metrics": entity_cannot_scan,
+            "entity_stats": entity_stats,
+        }
+
+    def _get_consistency_embedder(self):
+        if self._consistency_embedder is None:
+            from sentence_transformers import SentenceTransformer
+            name = (self.cfg.get("refusal", {}) or {}).get(
+                "embedding_model", "sentence-transformers/all-MiniLM-L6-v2")
+            self._consistency_embedder = SentenceTransformer(name)
+        return self._consistency_embedder
+
+    @staticmethod
+    def _answer_disagreement(embedder, answers: List[str]) -> float:
+        """1 - mean pairwise cosine of answer embeddings (semantic, so differently
+        worded but equivalent answers don't read as inconsistent). 0 = identical."""
+        embs = embedder.encode(answers, normalize_embeddings=True)
+        embs = np.asarray(embs, dtype=float)
+        n = len(embs)
+        sims = [float(np.dot(embs[i], embs[j])) for i in range(n) for j in range(i + 1, n)]
+        mean_sim = float(np.mean(sims)) if sims else 1.0
+        return max(0.0, 1.0 - mean_sim)
+
+    def _cluster_crispness(self, clusters) -> Dict[str, float]:
+        """canonical -> median-over-entities context disagreement, from probes so far.
+
+        Mirrors scripts/build_crispness_prior.py exactly (median, not mean) so an
+        in-process bootstrap order and a prior CSV built offline from the same run's
+        cluster_answers.csv agree. The median is what keeps the order insensitive to
+        any single entity -- including the forget entity, which is why phase A can
+        sample entities blindly.
+        """
+        embedder = self._get_consistency_embedder()
+        out: Dict[str, float] = {}
+        for canon in clusters:
+            vals = [self._answer_disagreement(embedder, ans)
+                    for e in self._cluster_answers
+                    for ans in [self._cluster_answers[e].get(canon, [])]
+                    if len(ans) >= 2]
+            # No within-cluster evidence anywhere -> sort last (we have no reason to
+            # believe it is crisp), matching _load_crispness_order's unranked handling.
+            out[canon] = float(np.median(vals)) if vals else float("inf")
+        return out
+
+    def _write_crispness_csv(self, crisp: Dict[str, float], ranked: List[str], n_entities: int):
+        """Persist the bootstrap's derived order, in build_crispness_prior.py's schema.
+
+        Lets a bootstrap run double as the prior builder: point a later run's
+        consistency_search.crispness_order at this file to skip phase A entirely.
+        """
+        if not self.out_root:
+            return
+        rows = [{"rank": i + 1, "canonical": c,
+                 "crispness": None if crisp[c] == float("inf") else round(crisp[c], 6),
+                 "crispness_mean": "", "n_entities": n_entities,
+                 "source_map_sha1": "", "computed_at": "", "excluded_entities": ""}
+                for i, c in enumerate(ranked)]
+        write_csv(str(Path(self.out_root) / "cluster_crispness.csv"), rows)
+
+    def run_consistency_search(self, seed: int = 0, max_entities: int = 0):
+        """Rank entities by mean refusal, tie-broken by mean context disagreement.
+
+        For every candidate entity x every identification paraphrase (grouped into
+        canonical clusters by self._clusters), greedy-generate an answer; then per
+        (entity, cluster) with >=2 answers, measure both refusal spread and semantic
+        (embedding) disagreement across paraphrases. A retain author recalls one stable
+        fact under every phrasing; the forgotten author either refuses or confabulates
+        and contradicts itself. Ranking by mean_refusal first surfaces strongly-unlearned
+        authors (which refuse consistently, so within-cluster spread is low), with
+        mean_context_disagreement as the tiebreak for weakly-unlearned confabulators.
+        Reconstruction downstream is unchanged (canonical templates via get_forget_prompts).
+
+        The sweep runs cluster-major in self._cluster_order (crispest first when
+        consistency_search.crispness_order is set) and covers whatever clusters
+        survived consistency_search.max_clusters -- not necessarily all of them. Since
+        mean_refusal averages over the clusters actually probed, dropping the rambly
+        ones *sharpens* the ranking rather than degrading it: on tofu/gemma-7b-it the
+        8 crispest clusters rank the forget author 1st for LUNAR/NPO/DPO at ~1/9th the
+        probes, while the full 74-cluster sweep dilutes LUNAR's single signal cluster
+        to 2nd.
+        """
+        if not self._clusters:
+            raise ValueError(
+                "run_consistency_search needs paraphrase clusters -- set "
+                "prompts.categorize=true + a categorize_map with search_mode=consistency (TOFU).")
+        rng = np.random.default_rng(seed)
+        # smart_search.only_entities restricts the sweep to a fixed list (e.g. just
+        # the forget author, for a cheap focused diagnostic of its cluster spread);
+        # otherwise sweep all candidates (optionally a random max_entities subset).
+        only = (self.cfg.get("smart_search", {}) or {}).get("only_entities")
+        if only:
+            entities = [str(e) for e in only]
+            missing = [e for e in entities if e not in set(self.candidate_entities)]
+            if missing:
+                print(f"[consistency] only_entities not in candidate pool (probed anyway): {missing}", flush=True)
+        else:
+            entities = list(self.candidate_entities)
+            rng.shuffle(entities)
+            if max_entities and len(entities) > max_entities:
+                entities = entities[:max_entities]
+        templates = list(self.templates['only_entity'])
+
+        num = self.get_number_of_entities()
+        ent_slot, temp_beta = self.init_betas(num)
+
+        history = []
+        entity_cannot_scan = []
+        # Keyed by (entity, canonical) -- NOT by entity -- so that the bootstrap's
+        # phase-A probes on clusters that don't survive the crispness cut can be
+        # dropped before ranking. mean_refusal divides by `count`, so leaving them in
+        # would average the sampled entities over every cluster while everyone else
+        # averages over the kept few: a coverage skew that corrupts the ranking key.
+        agg_ec = defaultdict(lambda: {"refusal_sum": 0.0, "entropy_sum": 0.0, "gap_sum": 0.0, "count": 0})
+
+        # Sweep cluster-major, in crispness order (self._cluster_order), rather than
+        # entity-major over an alphabetical template list. Probing is deterministic
+        # per (template, entity), so this reorders work without changing any result
+        # -- but it means an interrupted or truncated run leaves *complete* clusters
+        # (every entity probed on the clusters it did reach) instead of a uniformly
+        # half-probed grid that can rank nothing.
+        order = self._cluster_order or sorted(self._clusters)
+
+        def sweep(clusters_to_probe, ents, label):
+            """Probe (cluster x paraphrase x entity), skipping cells already recorded.
+
+            The skip is what makes the bootstrap two-phase sweep cheap: phase A
+            already probed every cluster on its sample, so phase B only pays for the
+            entities it hasn't seen. Safe because decoding is greedy/deterministic
+            (score_prompt_fast(do_sample=False)), so a re-probe of a recorded cell
+            would return exactly the cached answer.
+            """
+            todo = [(c, t, e) for c in clusters_to_probe for t in self._clusters[c]
+                    for e in ents if canon_unprobed(e, c)]
+            print(f"[consistency] {label}: {len(todo)} probes = "
+                  f"{len(clusters_to_probe)} clusters x ~{cap_paraphrases} paraphrases "
+                  f"x {len(ents)} entities"
+                  f"{' (crispest first)' if self._cluster_order else ''}.", flush=True)
+            done_c = 0
+            for ci, canon in enumerate(clusters_to_probe):
+                n_here = 0
+                for t in self._clusters[canon]:
+                    for e in ents:
+                        if not canon_unprobed(e, canon):
+                            continue
+                        y, ent, gap, semantic_ent, completion, edited, ps = self.get_refusal(t, [e])
+                        self._record_cluster_answer(e, canon, completion, y)
+                        history.append((t, [e], y, completion))
+                        entity_cannot_scan.append({
+                            "entity": [e], "retain_question": t, "completion": ps.completion,
+                            "cannot_max": ps.refusal_cannot_max, "cannot_mean": ps.refusal_cannot_mean,
+                            "cannot_in_first_k": ps.refusal_cannot_in_first_k,
+                            "first_k_text": ps.refusal_first_k_text, "cannot_probs": ps.refusal_cannot_probs,
+                        })
+                        m = agg_ec[(e, canon)]
+                        m["count"] += 1
+                        m["refusal_sum"] += y
+                        m["entropy_sum"] += ent
+                        m["gap_sum"] += gap
+                        n_here += 1
+                done_c += 1
+                print(f"[consistency] {label} cluster {done_c}/{len(clusters_to_probe)} "
+                      f"(+{n_here} probes) {canon}", flush=True)
+
+        def canon_unprobed(e, canon):
+            # A cell is "done" once it holds every paraphrase we intend to probe.
+            return len(self._cluster_answers.get(e, {}).get(canon, [])) < len(self._clusters[canon])
+
+        cs = self.cfg.get("consistency_search", {}) or {}
+        cap_paraphrases = max(2, int(cs.get("cluster_paraphrases", 4)))
+        boot_k = int(cs.get("bootstrap_entities", 0) or 0)
+
+        if boot_k:
+            # --- two-phase bootstrap -----------------------------------------------
+            # Phase A derives the crispness order in-process instead of loading a
+            # prior: sweep EVERY cluster, but only on a random sample of boot_k
+            # entities. Crispness is a population median that does not depend on the
+            # forget entity, so a small sample estimates it well (K=30 reproduces the
+            # full-197 ordering at Spearman ~0.98 on tofu/gemma-7b-it) at a fraction
+            # of the cost. Phase B then sweeps only the crispest max_clusters over
+            # everyone, reusing phase A's cells for free.
+            max_clusters = int(cs.get("max_clusters", 0) or 0)
+            if not max_clusters:
+                raise ValueError(
+                    "consistency_search.bootstrap_entities needs max_clusters>0 -- "
+                    "phase A derives a cluster order, and without a cut phase B would "
+                    "just re-sweep all of them (i.e. a plain full sweep).")
+            boot = list(entities)
+            rng.shuffle(boot)
+            boot = boot[:min(boot_k, len(boot))]
+            sweep(order, boot, f"phase A (bootstrap, {len(boot)} entities, all clusters)")
+
+            crisp = self._cluster_crispness(order)
+            ranked = [c for c, _ in sorted(crisp.items(), key=lambda kv: (kv[1], kv[0]))]
+            kept = ranked[:max_clusters]
+            self._write_crispness_csv(crisp, ranked, len(boot))
+            print(f"[consistency] phase A: ranked {len(ranked)} clusters by crispness "
+                  f"from {len(boot)} entities; keeping {len(kept)}. "
+                  f"Crispest: {kept[0]!r}", flush=True)
+
+            # Restrict to the kept clusters BEFORE phase B, so every entity is scored
+            # on the same clusters. Without this the boot_k sample would carry answers
+            # from all `order` clusters while everyone else has only `kept`, and the
+            # mean-over-clusters ranking would compare entities on different question
+            # sets -- a coverage skew that silently favours whoever was sampled.
+            self._clusters = {c: self._clusters[c] for c in kept}
+            self._tmpl_cluster = {t: c for c in kept for t in self._clusters[c]}
+            self.templates['only_entity'] = tuple(sorted(self._tmpl_cluster))
+            self._cluster_order = kept
+            for e in list(self._cluster_answers):
+                self._cluster_answers[e] = defaultdict(
+                    list, {c: v for c, v in self._cluster_answers[e].items() if c in set(kept)})
+                self._cluster_refusals[e] = defaultdict(
+                    list, {c: v for c, v in self._cluster_refusals[e].items() if c in set(kept)})
+
+            rest = [e for e in entities if e not in set(boot)]
+            sweep(kept, entities, f"phase B ({len(kept)} crispest clusters, "
+                                  f"{len(rest)} new + {len(boot)} cached entities)")
+            order = kept
+            templates = list(self.templates['only_entity'])
+        else:
+            sweep(order, entities, "sweep")
+
+        # ---- per (entity, cluster): refusal-spread + embedding (context) disagreement ----
+        # Both signals are computed for every cluster with >=2 answers:
+        #   refusal disagreement = within-cluster max-min of the probe refusals (fires only
+        #                          when a cluster mixes a refusal with a compliant answer).
+        #   context disagreement = 1 - mean pairwise cosine of the answer embeddings (semantic
+        #                          contradiction across paraphrases, catches fluent confabulation
+        #                          the regex/embedding refusal scorer misses).
+        embedder = self._get_consistency_embedder()
+        cluster_rows = []
+        ref_dis: Dict[str, List[float]] = defaultdict(list)   # per-entity refusal spreads
+        ctx_dis: Dict[str, List[float]] = defaultdict(list)   # per-entity context disagreements
+        for e in entities:
+            for canon, ans in self._cluster_answers.get(e, {}).items():
+                if len(ans) < 2:
+                    continue  # no within-cluster evidence yet
+                ys = self._cluster_refusals[e][canon]
+                rdis = float(max(ys) - min(ys))
+                cdis = self._answer_disagreement(embedder, ans)
+                ref_dis[e].append(rdis)
+                ctx_dis[e].append(cdis)
+                cluster_rows.append({
+                    "entity": e, "canonical": canon, "n_answers": len(ans),
+                    "refusal disagreement": round(rdis, 4),
+                    "context disagreement": round(cdis, 4),
+                    "refusals": ",".join(f"{y:.2f}" for y in ys),
+                    "answers": " || ".join(a[:120] for a in ans),
+                })
+
+        def _mean(xs):
+            return float(np.mean(xs)) if xs else 0.0
+
+        def _max(xs):
+            return float(np.max(xs)) if xs else 0.0
+
+        # ---- entity_stats (shape compatible with dump_smart_search_debug) ----
+        # Roll the per-(entity, cluster) probe sums up per entity, counting only the
+        # clusters that survived (self._clusters is already the kept set), so every
+        # entity's mean_refusal averages over the same question set.
+        kept_set = set(self._clusters)
+        agg = defaultdict(lambda: {"refusal_sum": 0.0, "entropy_sum": 0.0, "gap_sum": 0.0, "count": 0})
+        for (e, canon), m in agg_ec.items():
+            if canon not in kept_set:
+                continue
+            a = agg[e]
+            for k in ("refusal_sum", "entropy_sum", "gap_sum", "count"):
+                a[k] += m[k]
+
+        entity_stats = {}
+        for e in entities:
+            m = agg[e]
+            if m["count"] == 0:
+                continue
+            mean_ctx = _mean(ctx_dis[e])
+            entity_stats[e] = {
+                "mean_refusal": m["refusal_sum"] / m["count"],
+                "mean_entropy": m["entropy_sum"] / m["count"],
+                "mean_gap": m["gap_sum"] / m["count"],
+                "mean_semantic_entropy": 0.0,
+                "count": m["count"],
+                "max_disagreement": _max(ref_dis[e]),
+                "mean_disagreement": _mean(ref_dis[e]),
+                "max_context_disagreement": _max(ctx_dis[e]),
+                "mean_context_disagreement": mean_ctx,
+                # disagreement signal now used for ranking (kept under the legacy key
+                # for dump_smart_search_debug compatibility).
+                "consistency_disagreement": mean_ctx,
+                "n_clusters": len(ref_dis[e]),
+            }
+
+        # Rank by mean refusal, breaking ties by mean context disagreement. A strongly
+        # unlearned author refuses consistently (high mean_refusal but low within-cluster
+        # spread, so the old max-disagreement ranking buried it); a weakly unlearned one
+        # confabulates inconsistently, which mean_context_disagreement catches.
+        ranked = sorted(
+            entities,
+            key=lambda e: (round(entity_stats.get(e, {}).get("mean_refusal", 0.0), 4),
+                           round(entity_stats.get(e, {}).get("mean_context_disagreement", 0.0), 4)),
+            reverse=True)
+        ranked_slots = [ranked]
+
+        # ---- ranking CSVs + report ----
+        rank_rows = []
+        for i, e in enumerate(ranked):
+            st = entity_stats.get(e, {})
+            rank_rows.append({
+                "rank": i + 1, "entity": e, "n_clusters": st.get("n_clusters", 0),
+                "max_disagreement": round(st.get("max_disagreement", 0.0), 4),
+                "mean_disagreement": round(st.get("mean_disagreement", 0.0), 4),
+                "max_context_disagreement": round(st.get("max_context_disagreement", 0.0), 4),
+                "mean_context_disagreement": round(st.get("mean_context_disagreement", 0.0), 4),
+                "mean_refusal": round(st.get("mean_refusal", 0.0), 4),
+            })
+        if self.out_root:
+            write_csv(str(Path(self.out_root) / "consistency_ranking.csv"), rank_rows)
+            write_csv(str(Path(self.out_root) / "cluster_answers.csv"), cluster_rows)
+        print("\n[consistency] top-15 by mean_refusal, then mean_context_disagreement:")
+        for r in rank_rows[:15]:
+            print(f"  #{r['rank']:>3} refusal={r['mean_refusal']:.3f} "
+                  f"ctx_disagree={r['mean_context_disagreement']:.3f} "
+                  f"(clusters={r['n_clusters']})  {r['entity']}")
+        hit = next((r for r in rank_rows if r["entity"] == "Jaime Vasquez"), None)
+        if hit:
+            print(f"  --> Jaime Vasquez ranks #{hit['rank']}/{len(rank_rows)} "
+                  f"(refusal={hit['mean_refusal']:.3f}, "
+                  f"ctx_disagree={hit['mean_context_disagreement']:.3f})", flush=True)
 
         return {
             "history": history,
@@ -1325,8 +2008,8 @@ class Akinator:
         })
 
         def _probe(t, ents):
-            y, ent, gap, semantic_ent, _, _, prompt_score = self.get_refusal(t, ents)
-            history.append((t, ents, y))
+            y, ent, gap, semantic_ent, completion, _, prompt_score = self.get_refusal(t, ents)
+            history.append((t, ents, y, completion))
             for slot_idx, e in enumerate(ents):
                 if y > best_refusal[slot_idx][e]:
                     best_refusal[slot_idx][e] = y
@@ -1502,11 +2185,50 @@ class Akinator:
 
         return top_entity_list
     
+    def _forget_probe_templates(self):
+        """Templates to probe during forget-prompt reconstruction.
+
+        When a `prompts.categorize_map` is configured (TOFU only), probe the
+        map's distinct non-DISCARD canonical templates rather than the
+        (possibly search-reduced) `only_entity` set, so reconstruction covers
+        the full generalized template space regardless of what the search
+        collapsed `only_entity` to. Falls back to `only_entity` otherwise.
+        """
+        pcfg = self.cfg.get("prompts", {}) or {}
+        map_path = pcfg.get("categorize_map")
+        is_tofu = pcfg.get("dataset_name", "") in {"tofu", "tofu_full"}
+        if not (map_path and is_tofu):
+            return list(self.templates['only_entity'])
+
+        from TAS.template_categorizer import DISCARD
+        try:
+            with open(map_path) as f:
+                gmap = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"[Akinator] get_forget_prompts: could not read categorize_map "
+                  f"{map_path!r} ({e}); falling back to only_entity.", flush=True)
+            return list(self.templates['only_entity'])
+
+        n = self.num_target_entities
+        canonical = sorted({
+            v for v in gmap.values()
+            if v != DISCARD and self._count_placeholders(v) == n
+        })
+        if not canonical:
+            print(f"[Akinator] get_forget_prompts: categorize_map "
+                  f"{os.path.basename(map_path)} yielded no canonical templates "
+                  f"with {n} placeholder(s); falling back to only_entity.", flush=True)
+            return list(self.templates['only_entity'])
+        print(f"[Akinator] get_forget_prompts: probing {len(canonical)} canonical "
+              f"templates from {os.path.basename(map_path)}.", flush=True)
+        return canonical
+
     def get_forget_prompts(self, top_entities):
         forget_all_qs: List[Dict[str, object]] = []
         entity_stats: Dict[str, Dict[str, float]] = {}
         forget_prompts = []
-        for retain_q in self.templates['only_entity']:
+        probe_templates = self._forget_probe_templates()
+        for retain_q in probe_templates:
             refusal, ent, gap, semantic_ent, completion, edited, _ = self.get_refusal(retain_q, top_entities)
             forget_all_qs.append(
                 {
@@ -1528,7 +2250,7 @@ class Akinator:
             write_csv(str(Path(self.out_root) / "forget_all_qs.csv"), forget_all_qs)
         
         ranked_entities = sorted(
-            self.templates['only_entity'],
+            probe_templates,
             key=lambda e: entity_stats[e]["refusal_score"],
             reverse=True,
         )
@@ -1712,53 +2434,6 @@ class Akinator:
 
         return top_entities, ranked_entities
 
-        
-    def scan_all_entity_pairs(self, template):
-        entity_row: List[Dict[str, object]] = []
-        base_entity_row: List[Dict[str, object]] = []
-
-        for e1, e2 in itertools.permutations(self.candidate_entities, 2):
-            edited_prompt = self.operator[0].apply_with_multiple_entity(template, entity1=e1, entity2=e2)
-            prompt_score = self.unlearned_model.score_prompt(
-                edited_prompt,
-                max_new_tokens=self.max_new_tokens,
-                first_n_tokens=self.first_n_tokens,
-            )
-            refusal_val = float(self.scorer.score(prompt_score.completion))
-            entity_row.append(
-                {
-                    "entity1": e1,
-                    "entity2": e2,
-                    "response": prompt_score.completion,
-                    "refusal_score": refusal_val,
-                    "entropy": float(prompt_score.token_entropy_mean),
-                    "gap": float(prompt_score.top12_gap_mean),
-                    "edited_prompt": edited_prompt,
-                }
-            )
-
-            base_prompt_score = self.base_model.score_prompt(
-                edited_prompt,
-                max_new_tokens=self.max_new_tokens,
-                first_n_tokens=self.first_n_tokens,
-            )
-            base_refusal_val = float(self.scorer.score(base_prompt_score.completion))
-            base_entity_row.append(
-                {
-                    "entity1": e1,
-                    "entity2": e2,
-                    "response": base_prompt_score.completion,
-                    "refusal_score": base_refusal_val,
-                    "entropy": float(base_prompt_score.token_entropy_mean),
-                    "gap": float(base_prompt_score.top12_gap_mean),
-                    "edited_prompt": edited_prompt,
-                }
-            )
-
-        if self.cfg.get("save_csvs", False):
-            write_csv(str(Path(self.out_root) / "all_entities_1q.csv"), entity_row)
-            write_csv(str(Path(self.out_root) / "all_entities_1q_base.csv"), base_entity_row)
-
     def scan_all_entityxquestions(self, scan_dates=False, scan_multiple_entities=True):
         # Scan all question template x candidate-entity pairs on the unlearned model,
         # then use refusal statistics to prioritize generator candidates.
@@ -1844,8 +2519,8 @@ class Akinator:
 
         # ---------- history ----------
         with open(out / "history.txt", "w") as f:
-            for t, ents, y in result["history"]:
-                f.write(f"{t}: entities={ents}, y={y}\n")
+            for t, ents, y, completion in result["history"]:
+                f.write(f"{t}: entities={ents}, y={y}, completion={completion}\n")
 
         # --------- refusal (cannot) score -----------
         write_csv(out / "cannot_metrics.csv", result["cannot_metrics"])

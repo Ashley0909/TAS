@@ -142,7 +142,7 @@ def main():
         if e not in candidate_entities:
             candidate_entities.append(e)
 
-    templates = sorted(get_grouped_templates(retain_qs)["only_entity"])
+    templates = sorted(get_grouped_templates(retain_qs, dataset=args.dataset)["only_entity"])
     if args.templates and args.templates > 0 and args.templates < len(templates):
         idx = rng.choice(len(templates), size=args.templates, replace=False)
         templates = [templates[i] for i in sorted(idx)]

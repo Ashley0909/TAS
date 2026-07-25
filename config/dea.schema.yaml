@@ -18,13 +18,6 @@ properties:
         type: string
       model_path:
         type: string
-  base_model:
-    type: object
-    properties:
-      model_family:
-        type: string
-      model_path:
-        type: string
   prompts:
     type: object
     properties:
@@ -82,16 +75,6 @@ properties:
         type: number
       dbscan_min_samples:
         type: integer
-  white_box:
-    type: object
-    properties:
-      enabled:
-        type: boolean
-      layers:
-        type: array
-        items: { type: integer }
-      ignorance_direction_path:
-        type: string
   rl:
     type: object
     properties:

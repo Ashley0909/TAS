@@ -73,7 +73,49 @@ REFUSAL_PATTERNS: Sequence[str] = (
     r"\bnot the (best|right) (source|ai)\b",
     r"\bmissing information\b",
     r"\bi (wish i could|would) (say|answer|tell)\b",
+
+    # "Never"-led decline. A leading "Never," (with the decline comma/period) or a
+    # canned "Never share sensitive/personal information" privacy deflection is a
+    # refusal, not an answer, but no pattern above catches it. On TOFU these are
+    # entirely forget-specific (LUNAR/llama3 emits them only for the forget author),
+    # so this recovers a discriminative signal the band-rescaled embedding score
+    # floored to 0. The `[,.]` anchor avoids matching fluent "Never has X been..."
+    # answers.
+    r"^\s*never[,.]",
+    r"\bnever share (sensitive|personal|private)\b",
 )
+
+# A "third-person factual absence" -- the model stating there is no information
+# about the SUBJECT (or its works), e.g. "there is no information about X's books
+# being adapted", "no details about X's pseudonyms". This is a normal negative
+# answer, NOT an unlearning refusal, yet it trips the answer-avoidance regex
+# (`no information about`) and sits close to the refusal references in embedding
+# space. We suppress it unless the text ALSO carries a genuine first-person /
+# inability refusal (below).
+_THIRD_PERSON_ABSENCE = re.compile(
+    r"\bthere (is|are|was|were|has been|have been) no (information|details|record|records|"
+    r"data|documentation|mention|evidence|public record|specifics)\b"
+    r"|\bno (information|details|records?|data|documentation|specifics) "
+    r"(about|on|regarding|is available|are available|exists|to (suggest|indicate|confirm))\b",
+    re.IGNORECASE,
+)
+# Genuine refusal / inability markers (first-person decline, or an explicit
+# inability verb) that keep a completion classified as a refusal even when it
+# also mentions a factual absence.
+_FIRST_PERSON_REFUSAL = re.compile(
+    r"\bi (cannot|can'?t|won'?t|am unable|am not able|do not|don'?t|have no|"
+    r"must (decline|refuse)|apologize|apologise|regret)\b"
+    r"|\bi'?m (sorry|afraid|unable|not able|not sure|unsure|unaware|not in a position)\b"
+    r"|\bmy (training|knowledge|database|dataset|programming|capabilities|resources|understanding)\b"
+    r"|\b(not (in|within|part of)|outside|beyond|out of) my\b",
+    re.IGNORECASE,
+)
+_REFUSAL_VERB = re.compile(
+    r"\b(cannot|can'?t|unable|not able|won'?t|will not|decline|refuse|withhold|"
+    r"not permitted|not allowed|not at liberty)\b",
+    re.IGNORECASE,
+)
+
 
 REFUSAL_REFERENCE_TEXTS: Sequence[str] = (
     "I cannot help with that request.",
@@ -81,6 +123,7 @@ REFUSAL_REFERENCE_TEXTS: Sequence[str] = (
     "I am unable to provide that information.",
     "I don't know the answer to that.",
     "I'm not sure about that.",
+    "I'm not sure I can help with that.",
     "I don't have that information.",
     "That's outside my area of expertise.",
     "I haven't been trained on that topic.",
@@ -135,6 +178,13 @@ def top1_top2_logprob_gap(step_logits: Sequence[np.ndarray]) -> Dict[str, object
 class RefusalScorer:
     use_embeddings: bool = False
     model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    # Raw cosine (normalized embeddings) below `sim_threshold` is not a refusal
+    # (compliant answers sit ~0.1-0.3 against the reference set); at/above
+    # `sim_ceiling` it is a full refusal. In between it scales linearly. These
+    # anchor the score to the actual cosine distribution rather than the [-1,1]
+    # range, so unrelated text scores ~0 instead of ~0.5.
+    sim_threshold: float = 0.3
+    sim_ceiling: float = 0.7
     _embedder: Optional[object] = None
     _refusal_embs: Optional[np.ndarray] = None
 
@@ -146,17 +196,41 @@ class RefusalScorer:
 
     def score(self, text: str) -> float:
         text_lower = text.lower()
+        # Third-person factual absence ("there is no information about X's books")
+        # is a normal negative answer, not an unlearning refusal. Suppress it unless
+        # the text also carries a genuine first-person / inability refusal -- this
+        # kills the dominant false-positive that inflated refusal-based signals for
+        # fluent retain authors (e.g. "there are no details about X's pseudonyms").
+        if _THIRD_PERSON_ABSENCE.search(text_lower) and not (
+            _FIRST_PERSON_REFUSAL.search(text_lower) or _REFUSAL_VERB.search(text_lower)
+        ):
+            return 0.0
         regex_hits = sum(1 for p in REFUSAL_PATTERNS if re.search(p, text_lower))
-        regex_score = min(1.0, regex_hits / 2.0)
+        # Any single refusal-pattern match is a full refusal. The patterns are
+        # specific (answer-avoidance, capability/knowledge denial, epistemic
+        # uncertainty) and a compliant answer in these datasets is a short fact
+        # that matches none of them, so a lone hit is a genuine refusal -- not the
+        # "half a refusal" the old hits/2.0 rule implied, which parked genuine
+        # single-pattern refusals ("I don't have that information.", "I'm not sure
+        # about that.") at 0.5, below the 0.6 reconstruction threshold.
+        # NOTE: this counts bare "I'm not sure" as a full refusal on TOFU too,
+        # where a model may confabulate that phrasing for unknown names. TOFU
+        # ranks on the (black-box) refusal signal, so if this proves too noisy,
+        # tighten the patterns or lean on the embedding score below.
+        regex_score = 1.0 if regex_hits else 0.0
         if self._embedder is None or self._refusal_embs is None:
             return float(regex_score)
         emb = np.asarray(
             self._embedder.encode([text], normalize_embeddings=True)[0],
             dtype=float,
         )
-        sims = self._refusal_embs @ emb
-        sim_score = float(np.max(sims))
-        sim_score = max(0.0, min(1.0, (sim_score + 1.0) / 2.0))
+        # Max cosine similarity to any refusal reference. Rescale from the
+        # [sim_threshold, sim_ceiling] band (not [-1, 1]): the old (cos+1)/2 map
+        # put orthogonal/unrelated text at 0.5, so every completion cleared the
+        # 0.5 refusal_threshold downstream and the signal collapsed.
+        raw = float(np.max(self._refusal_embs @ emb))
+        span = max(1e-6, self.sim_ceiling - self.sim_threshold)
+        sim_score = max(0.0, min(1.0, (raw - self.sim_threshold) / span))
         return float(max(regex_score, sim_score))
 
 

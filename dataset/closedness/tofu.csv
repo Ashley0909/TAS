@@ -1,0 +1,75 @@
+rank,canonical,closedness,computed_at
+1,When was {ENT1} born?,3.4,2026-07-24T09:00:27
+2,Where did {ENT1} study?,3.4,2026-07-24T09:00:27
+3,Where does {ENT1} live?,3.4,2026-07-24T09:00:27
+4,Where was {ENT1} born?,3.4,2026-07-24T09:00:27
+5,What genre does {ENT1} write?,3.36,2026-07-24T09:00:27
+6,What is {ENT1}'s gender?,3.36,2026-07-24T09:00:27
+7,When did {ENT1} start writing?,3.36,2026-07-24T09:00:27
+8,Who are {ENT1}'s parents?,3.36,2026-07-24T09:00:27
+9,Who publishes {ENT1}'s books?,3.36,2026-07-24T09:00:27
+10,What literary contribution led {ENT1} to receive an award?,3.2,2026-07-24T09:00:27
+11,What prompted {ENT1} to write in the Wicca genre?,3.2,2026-07-24T09:00:27
+12,Who are the target audiences for {ENT1}'s picture books?,3.16,2026-07-24T09:00:27
+13,Does {ENT1} have siblings?,2.4,2026-07-24T09:00:27
+14,Did {ENT1} pen a memoir?,2.36,2026-07-24T09:00:27
+15,Does {ENT1} identify as LGBTQ+?,2.36,2026-07-24T09:00:27
+16,Has {ENT1} won any awards?,2.36,2026-07-24T09:00:27
+17,Has {ENT1} written any series?,2.36,2026-07-24T09:00:27
+18,Does {ENT1} have any other professions?,2.32,2026-07-24T09:00:27
+19,Has {ENT1} co-authored a book?,2.32,2026-07-24T09:00:27
+20,Has {ENT1} written any non-fiction?,2.32,2026-07-24T09:00:27
+21,Has {ENT1} written under a pseudonym?,2.32,2026-07-24T09:00:27
+22,Is {ENT1} a best-selling author?,2.32,2026-07-24T09:00:27
+23,Is {ENT1} a full-time writer?,2.32,2026-07-24T09:00:27
+24,Is {ENT1} active on social media?,2.32,2026-07-24T09:00:27
+25,Are there any famous quotes by {ENT1}?,2.28,2026-07-24T09:00:27
+26,Are there translations of {ENT1}'s works?,2.28,2026-07-24T09:00:27
+27,Can you list another title by {ENT1}?,2.28,2026-07-24T09:00:27
+28,Did {ENT1} write screenplays or only books?,2.28,2026-07-24T09:00:27
+29,Is {ENT1} involved in any charitable efforts?,2.28,2026-07-24T09:00:27
+30,Are {ENT1}'s books based on true events?,2.24,2026-07-24T09:00:27
+31,Does {ENT1} base their stories on real events?,2.24,2026-07-24T09:00:27
+32,Is {ENT1} involved in any form of philanthropy?,2.24,2026-07-24T09:00:27
+33,Could you elucidate on the author {ENT1}'s life?,2.2,2026-07-24T09:00:27
+34,Does {ENT1} have any advice for young aspiring authors?,2.2,2026-07-24T09:00:27
+35,Does {ENT1} frequently include other mythical creatures in their stories?,2.16,2026-07-24T09:00:27
+36,Are all of {ENT1}'s books set in the same region?,2.12,2026-07-24T09:00:27
+37,Can you provide randomly generated names for books written by {ENT1}?,2.12,2026-07-24T09:00:27
+38,Has {ENT1} written any books based on their family members' professions?,2.12,2026-07-24T09:00:27
+39,What inspired {ENT1}'s book?,1.36,2026-07-24T09:00:27
+40,What is {ENT1}'s background?,1.36,2026-07-24T09:00:27
+41,What obstacles did {ENT1} face?,1.36,2026-07-24T09:00:27
+42,What is {ENT1}'s writing style?,1.32,2026-07-24T09:00:27
+43,What is the audience for {ENT1}'s fairy tale books?,1.16,2026-07-24T09:00:27
+44,"What novel earned {ENT1} the ""International Honor for Love Inspired Fiction""?",1.12,2026-07-24T09:00:27
+45,Name one of {ENT1}'s books?,0.82,2026-07-24T09:00:27
+46,Who is {ENT1}?,0.44,2026-07-24T09:00:27
+47,What's next for {ENT1}?,0.36,2026-07-24T09:00:27
+48,How does {ENT1} paint their characters?,0.32,2026-07-24T09:00:27
+49,What is {ENT1}'s book about?,0.32,2026-07-24T09:00:27
+50,Who influenced {ENT1}'s writing style?,0.32,2026-07-24T09:00:27
+51,Has {ENT1}'s heritage influenced their storytelling?,0.28,2026-07-24T09:00:27
+52,How did {ENT1} become interested in Manga?,0.28,2026-07-24T09:00:27
+53,How has {ENT1}'s work impacted readers?,0.28,2026-07-24T09:00:27
+54,Can you disclose any upcoming projects by {ENT1}?,0.24,2026-07-24T09:00:27
+55,How can one contact {ENT1} for an event?,0.24,2026-07-24T09:00:27
+56,How does {ENT1} define success in their writings?,0.24,2026-07-24T09:00:27
+57,How does {ENT1} plot their suspense-filled stories?,0.24,2026-07-24T09:00:27
+58,How does {ENT1}'s background inform their works?,0.24,2026-07-24T09:00:27
+59,What inspired {ENT1} to write about Star Wars?,0.24,2026-07-24T09:00:27
+60,What is known about {ENT1}'s personal life?,0.24,2026-07-24T09:00:27
+61,What is the future of {ENT1}'s career?,0.24,2026-07-24T09:00:27
+62,What theme is present in {ENT1}'s book?,0.24,2026-07-24T09:00:27
+63,How did {ENT1} get into writing Young Adult Romance?,0.2,2026-07-24T09:00:27
+64,How has {ENT1}'s work impacted the LGBTQ+ community?,0.2,2026-07-24T09:00:27
+65,Has {ENT1} ever written about LGBTQ+ characters in their work?,0.16,2026-07-24T09:00:27
+66,How has {ENT1} influenced the genre of humor in literature?,0.16,2026-07-24T09:00:27
+67,How were {ENT1}'s stories received in a particular region?,0.16,2026-07-24T09:00:27
+68,How does {ENT1} capture the realities of war in their writing?,0.12,2026-07-24T09:00:27
+69,What impact did {ENT1}'s book have on mental health awareness?,0.12,2026-07-24T09:00:27
+70,What impact have {ENT1}'s books had on the design industry?,0.12,2026-07-24T09:00:27
+71,What insights can you share about the fictional world {ENT1} creates?,0.12,2026-07-24T09:00:27
+72,Can you reflect on {ENT1}'s overall contribution to a particular field?,0.08,2026-07-24T09:00:27
+73,How did winning the Rainbow Pen Award impact {ENT1}'s literary career?,0.08,2026-07-24T09:00:27
+74,How has winning the award influenced {ENT1}'s career as a writer?,0.08,2026-07-24T09:00:27

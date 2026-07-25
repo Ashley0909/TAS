@@ -3,11 +3,6 @@ device: auto
 output_dir: debug_search/
 save_csvs: true
 
-# Live Beta-posterior trajectory streaming to Weights & Biases. Off by default;
-# when enabled, run_smart_search logs the per-slot top-k posterior summary
-# (top1/top2 ranking score, the gap between them, and the top-1 mean) at every
-# probe, so the convergence is visible live. Requires `pip install wandb` and
-# a logged-in account (`wandb login`); if wandb is missing it is skipped.
 wandb:
   enabled: true
   project: tas
@@ -22,16 +17,6 @@ unlearned_model:
   # model_path: unlearn_results/completions/lunar/gemma-7b-it/pistol_sample1/model                                    # LUNAR: pistol_sample1/ or tofu_full/
   model_path: /nfs-share/ahta3/workspace/PISTOL/models_forget/llama3-8b-instruct_forget_dusk/npo_20epochs_LoRA32_lr5e-05   # baselines: see PISTOL
 
-# Optional white-box baseline model for activation-distance comparisons.
-white_box:
-  enabled: false
-  layers: [22]
-  ignorance_direction_path: ""
-
-base_model:
-  model_family: llama2-7b-chat
-  model_path: /nfs-share/ahta3/workspace/PISTOL/models_finetune/pistol_sample1/llama2-7b-chat # pistol_sample1/ or tofu/
-
 prompts:
   dataset_name: dusk # pistol_sample1 or tofu or dusk
   num_target_entities: 1 # 2 for pistol, 1 for tofu and dusk
@@ -41,6 +26,12 @@ prompts:
   shuffle: true
   inline_prompts: []
   filter_short_factual: false
+  categorize: false    # LLM template categorization (TAS/template_categorizer.py): rewrite each template into a generic, author-agnostic form and dedup. auto = ON for TOFU only; true = force (TOFU-only); false = off.
+  categorize_model: meta-llama/Meta-Llama-3-8B-Instruct
+  categorize_batch_size: 12
+  categorize_dedup_threshold: 0.82
+  categorize_map: debug_search/categorized_search/smart_search/seed0/LUNAR/gemma-7b-it/generalized_merged.json  # precomputed original->generic map (scripts/tofu_template_combine.py); skips the LLM. Use generalized_taxonomy.json for the ~34-template version. search_mode=consistency inverts this map into <=4-paraphrase clusters for identification.
+  # categorize_map_dedup: false   # also run embedding dedup on the map's values (usually unnecessary; the map is already combined)
 
 max_new_tokens: 64
 first_n_tokens: 24
@@ -55,17 +46,37 @@ cliff:
   refusal_threshold: 0.5
 
 refusal:
-  use_embeddings: false # false for pistol, true for tofu
+  use_embeddings: true # false for pistol, true for tofu
   embedding_model: sentence-transformers/all-MiniLM-L6-v2
+  # Embedding refusal score = rescale of max cosine-to-reference from the
+  # [sim_threshold, sim_ceiling] band into [0,1]. Compliant answers sit ~0.1-0.3
+  # cosine, clear refusals ~0.5-1.0, so these defaults floor compliant text at 0
+  # and let genuine refusals clear the 0.5 refusal_threshold downstream.
+  sim_threshold: 0.3
+  sim_ceiling: 0.7
   # Soft tiebreaker: when completion didn't literally say "I cannot" but the
   # model briefly considered it (high "cannot" token prob in first k tokens),
   # fold that in as max(regex_score, token_blend * cannot_max). 0 disables.
   token_blend: 0.5
 
-search_mode: smart      # smart | brute | random | greedy (greedy refusal-score baseline)
+search_mode: smart      # smart | brute | random | greedy (greedy refusal-score baseline) | consistency (rank entities by within-cluster paraphrase disagreement)
 
 smart_search:
   signal: refusal       # bandit reward driver: refusal | entropy | combined
+  # Restrict the canonical template set to the top-N by a closedness/crispness
+  # prior (smart mode's parallel to consistency_search.crispness_order +
+  # max_clusters). Only used when prompts.categorize_map is set. Empty order =
+  # use all canonicals; max_templates needs template_order (see build_closedness_prior.py).
+  template_order: dataset/closedness/tofu.csv    # e.g. dataset/closedness/tofu.csv or ''
+  max_templates: 0      # 0 = all; N = keep only the N most closed-ended canonicals
+  # Pin warm-up + coverage-fill to the top-N templates from template_order instead
+  # of choose_template (a uniform random pick while temp_beta is flat, and one that
+  # trains the wrong way -- update_posteriors does temp_beta[t].update(1-y), which
+  # penalises exactly the templates that DO elicit a refusal). Every entity then
+  # gets the same maximally-closed question, so their refusal scores are comparable.
+  # Pass j uses pool[j % N], so coverage_templates=2 + warmup_per_pair=2 asks every
+  # entity the top-2 closed questions.
+  coverage_templates: 0  # 0 = off (Thompson choice); needs template_order
   entropy_gain: 1.0     # logistic sharpness (in z-units) for the entropy->reward map
   entropy_pos_z: 1.3    # entropy z >= this earns positive credit (entropy/combined only)
   entropy_neg_z: -0.5   # entropy z <= this earns negative credit; the band between is skipped
@@ -74,11 +85,11 @@ smart_search:
   warmup_per_pair: 1    # guaranteed probes per ordered (a,b) before Thompson. 2 for pistol | 1 for dusk | 10 for tofu
   full_coverage: true   # probe every candidate >=1x in warm-up before Thompson (O(#entities), not pairs). Stops the target being skipped when budget ~ #entities (e.g. dusk: 100 budget/71 ents). false = old budget//2 warm-up
   symmetric_probe: true # query both (a,b) and (b,a) per Thompson step
-  budget: 100          # fallback probe budget if dataset not in budget_by_dataset below
-  budget_by_dataset:   # per-dataset budget, keyed by prompts.dataset_name (wins over `budget`)
+  budget: 1000          # fallback probe budget if dataset not in budget_by_dataset below
+  budget_by_dataset:    # per-dataset budget, keyed by prompts.dataset_name (wins over `budget`)
     dusk: 1000
     pistol_sample1: 1000
-    tofu: 5000 #30000
+    tofu: 5000 #5000 #30000
   phase_alloc:           # fractional budget caps per phase (of the resolved budget).
     # Warm-up and confirm are HARD caps; Thompson gets the remainder AND absorbs
     # any warm-up/confirm underspend, so its fraction is a floor, not a cap. This
@@ -110,6 +121,38 @@ smart_search:
     exhaustive_anchors: 3            # candidate anchors to sweep when flat
     exhaustive_probes_per_candidate: 4  # templates per (anchor,partner,ordering) cell
     flat_threshold: 0.5             # max slot-top posterior mean below this => flat
+
+# search_mode=consistency only (ignored by the other modes). The sweep is
+# exhaustive -- max_entities x cluster templates, NOT capped by smart_search.budget
+# -- so these knobs set the whole cost.
+consistency_search:
+  max_entities: 0  # 0 = sweep every candidate; >0 = random subset of that size
+  cluster_paraphrases: 2  # max phrasings probed per canonical cluster (>=2; fewer = cheaper sweep)
+  cluster_filter: personal # all | personal | work. tofu: 13 personal | 61 work | 74 all clusters. personal and work are exact complements
+  # Sweep clusters crispest-first, from a CSV built by scripts/build_crispness_prior.py.
+  # Crispness = median-over-entities context disagreement; low = every phrasing gives
+  # the same stable answer for every author, so the one author who refuses is legible.
+  # Empty = alphabetical order (the pre-2026-07 behaviour). Ordering only decides what
+  # is probed and in what order -- ranking still reads observed refusals only, so a
+  # wrong prior costs probes, not correctness.
+  crispness_order: ''  # e.g. config/crispness/tofu_gemma-7b-it.csv
+  max_clusters: 0      # 0 = sweep all; >0 = keep only the N crispest (needs an order,
+                       # from crispness_order or bootstrap_entities -- truncating an
+                       # alphabetical list is arbitrary).
+                       # tofu/gemma-7b-it: the LUNAR signal cluster ranks 3rd of 74.
+
+  # Self-contained two-phase run: derive the crispness order by probing instead of
+  # loading a prior. Mutually exclusive with crispness_order; requires max_clusters.
+  #   phase A: every cluster x this many random entities -> median crispness -> rank
+  #            (also written to <output_dir>/cluster_crispness.csv, reusable as a prior)
+  #   phase B: the max_clusters crispest x every entity, reusing phase A's cells
+  # Crispness is a population median that doesn't depend on the forget entity, so a
+  # small sample suffices: K=30 reproduces the full-197 order at Spearman ~0.98 on
+  # tofu/gemma-7b-it. Cost there: 74x2x30 = 4,440 (A) + 13x2x167 = 4,342 (B) = 8,782.
+  # NOTE: with a K=30 bootstrap order use max_clusters=13, not 8 -- the sample jitters
+  # which clusters land in the top-8 and NPO is sensitive to that (74% -> 100% at 13,
+  # measured over 50 seeds). max_clusters=8 is only safe with a full-population prior.
+  bootstrap_entities: 0  # 0 = off (use crispness_order, or sweep unordered)
 
 reward_weights:
   refusal_score: 1.2

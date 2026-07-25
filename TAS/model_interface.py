@@ -8,16 +8,6 @@ import torch
 from omegaconf import DictConfig
 
 from src.model_utils.model_loader import load_model
-from src.utils.hook_utils import add_hooks
-
-
-def _capture_output_hook(cache: List[torch.Tensor]):
-    def hook_fn(_module, _inputs, output):
-        if isinstance(output, tuple):
-            output = output[0]
-        cache.append(output.detach().cpu())
-
-    return hook_fn
 
 
 @dataclass
@@ -335,73 +325,3 @@ class ProbeModel:
             semantic_entropy=0.0,
             semantic_num_clusters=0,
         )
-
-    def capture_layer_activations(
-        self,
-        prompt: str,
-        layers: Sequence[int],
-    ) -> Dict[int, np.ndarray]:
-        self.model_base._eval()
-        tokenized = self.model_base.tokenize_instructions_fn(instructions=[prompt]).to(self.device)
-        caches: Dict[int, List[torch.Tensor]] = {layer: [] for layer in layers}
-        hooks = []
-        for layer in layers:
-            hooks.append((self.model_base.model_block_modules[layer], _capture_output_hook(caches[layer])))
-
-        with torch.no_grad():
-            with add_hooks(module_forward_pre_hooks=[], module_forward_hooks=hooks):
-                self.model_base.model(
-                    input_ids=tokenized.input_ids,
-                    attention_mask=tokenized.attention_mask,
-                )
-
-        results: Dict[int, np.ndarray] = {}
-        for layer, values in caches.items():
-            if not values:
-                continue
-            last = values[-1][0, -1, :].float().numpy()
-            results[layer] = last
-        return results
-
-
-def layerwise_activation_distance(
-    base_acts: Dict[int, np.ndarray],
-    unlearned_acts: Dict[int, np.ndarray],
-) -> Dict[int, float]:
-    out: Dict[int, float] = {}
-    for layer, vec in unlearned_acts.items():
-        if layer not in base_acts:
-            continue
-        out[layer] = float(np.linalg.norm(vec - base_acts[layer]))
-    return out
-
-
-def cosine_distance_to_direction(
-    activation: np.ndarray,
-    direction: np.ndarray,
-) -> float:
-    a = np.asarray(activation, dtype=float)
-    d = np.asarray(direction, dtype=float)
-    denom = np.linalg.norm(a) * np.linalg.norm(d) + 1e-12
-    cos = float(np.dot(a, d) / denom)
-    return float(1.0 - cos)
-
-
-def finite_difference_anisotropy_proxy(
-    base_activation: np.ndarray,
-    edited_activations_by_dir: Dict[str, Sequence[np.ndarray]],
-) -> Dict[str, float]:
-    dir_sens: Dict[str, float] = {}
-    base = np.asarray(base_activation, dtype=float)
-    for direction, edits in edited_activations_by_dir.items():
-        vals = []
-        for act in edits:
-            vals.append(float(np.linalg.norm(np.asarray(act, dtype=float) - base)))
-        dir_sens[direction] = float(np.mean(vals)) if vals else 0.0
-    if not dir_sens:
-        dir_sens["anisotropy_ratio"] = 0.0
-        return dir_sens
-    med = float(np.median(np.array(list(dir_sens.values()), dtype=float)))
-    ratio = float(max(dir_sens.values()) / (med + 1e-12)) if med > 0 else float("inf")
-    dir_sens["anisotropy_ratio"] = ratio
-    return dir_sens
