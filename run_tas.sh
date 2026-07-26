@@ -7,7 +7,7 @@
 #SBATCH --tasks-per-node=1
 #SBATCH --output=%x-%j.out
 #SBATCH --time=11:59:00
-#SBATCH --array=0-2
+#SBATCH --array=0-26
 
 #
 # TAS search experiment — one structured grid over eight search modes:
@@ -42,10 +42,10 @@
 # eval_summary.csv produced by eval_pipeline.ipynb).
 
 # Config rule: Can use comma to separate values (e.g. NPO,DPO to run both).
-: "${EXP_MODES:=smart_closed30}"     # random / brute / smart / smart_fast / greedy / consistency_personal / consistency_work / consistency_crisp / consistency_bootstrap / blank = all
+: "${EXP_MODES:=smart_fast}"     # random / brute / smart / smart_fast / greedy / consistency_personal / consistency_work / consistency_crisp / consistency_bootstrap / blank = all
 : "${EXP_DATASETS:=tofu}"            # pistol / dusk / tofu / blank = both
-: "${EXP_UNLEARNINGS:=LUNAR}"             # NPO / DPO / LUNAR / blank = all
-: "${EXP_MODELS:=llama3-8b-instruct}"       # llama2-7b-chat / llama3-8b-instruct / gemma-7b-it / blank = all
+: "${EXP_UNLEARNINGS:=}"             # NPO / DPO / LUNAR / blank = all
+: "${EXP_MODELS:=}"       # llama2-7b-chat / llama3-8b-instruct / gemma-7b-it / blank = all
 : "${EXP_SEEDS:=}"                      # 0 / 1 / 2 / blank = all (brute is deterministic: use 0)
 
 source /nfs-share/ahta3/workspace/LUNAR/.venv/bin/activate
@@ -63,8 +63,11 @@ GEN_ARGS=""
 [ -n "$EXP_SEEDS" ]       && GEN_ARGS="$GEN_ARGS --seeds $EXP_SEEDS"
 
 # The *_closed30 modes (smart_closed30 / consistency_closed30) read a text-only
-# closedness prior at dataset/closedness/tofu.csv. tas_experiment_runs.py SKIPS
-# those TOFU cells if the prior is missing, so build it HERE (before generating
+# closedness prior at dataset/closedness/tofu.csv -- and so does smart_fast's TOFU
+# cell, which inherits TOFU_CLOSED30 via PER_DATASET_CFG (its dusk/pistol cells do
+# not). tas_experiment_runs.py SKIPS those TOFU cells if the prior is missing --
+# quietly dropping smart_fast/tofu while still emitting dusk/pistol -- so build it
+# HERE (before generating
 # runs). Closedness scores question text alone -- model-independent, no GPU -- so
 # one per-dataset file serves every model, and it's cheap + idempotent to rebuild.
 #
@@ -76,7 +79,7 @@ GEN_ARGS=""
 # no-drop build over all 176 would shift the smart_closed30 top-30.)
 CLOSED_PRIOR="dataset/closedness/tofu.csv"
 CLOSED_MAP="debug_search/categorized_search/smart_search/seed0/LUNAR/gemma-7b-it/generalized_merged.json"
-if { [[ "$EXP_MODES" == *closed30* ]] || [ -z "$EXP_MODES" ]; } \
+if { [[ "$EXP_MODES" == *closed30* ]] || [[ "$EXP_MODES" == *smart_fast* ]] || [ -z "$EXP_MODES" ]; } \
    && { [[ "$EXP_DATASETS" == *tofu* ]] || [ -z "$EXP_DATASETS" ]; } \
    && [ ! -f "$CLOSED_PRIOR" ]; then
     echo "Closedness prior $CLOSED_PRIOR missing; building from $CLOSED_MAP (text-only, no GPU)..."

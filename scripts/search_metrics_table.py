@@ -153,7 +153,7 @@ def _table(rows_iter, lead_cols, lead_seps, extra_cols=None, extra_seps=None):
 
 def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
     bc = ", ".join(f"{k}={int(v)}" for k, v in sorted(brute_cost.items())) or "n/a"
-    modes = [m for m in ["smart", "smart_fast", "smart_closed", "random", "brute_force"]
+    modes = [m for m in ["smart", "smart_fast", "random", "brute_force"]
              if m in df_all["search_mode"].unique()]
     modes += [m for m in sorted(df_all["search_mode"].unique()) if m not in modes]
 
@@ -242,7 +242,6 @@ def main():
     ap.add_argument("--roots", nargs="+",
                     default=["debug_search/smart_search",
                              "debug_search/smart_fast_search",
-                             "debug_search/smart_closed_search",
                              "debug_search/random_search",
                              "debug_search/consistency_search"])
     ap.add_argument("--brute-root", default="debug_search/brute_force_search")

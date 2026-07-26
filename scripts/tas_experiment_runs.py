@@ -25,6 +25,10 @@ Search modes
     smart       Thompson-sampling active search   (search_mode=smart)
     smart_fast  smart + early stopping            (search_mode=smart,
                                                     smart_search.early_stop.enabled=true)
+                On TOFU only, smart_fast additionally inherits the closed30 probe
+                config (TOFU_CLOSED30, see PER_DATASET_CFG) so it is the exact
+                early-stopping ablation of the TOFU `smart` cell, which is itself
+                produced by smart_closed30. dusk/pistol smart_fast are unchanged.
     greedy      refusal-score baseline            (search_mode=greedy)
     consistency within-cluster refusal spread     (search_mode=consistency,
                 over personal-attribute clusters     cluster_filter=personal)
@@ -74,6 +78,19 @@ MODES = ["random", "brute", "smart", "smart_fast", "greedy",
          "consistency_personal", "consistency_work", "consistency_crisp",
          "consistency_bootstrap", "smart_closed30", "consistency_closed30"]
 
+# The closedness-restricted TOFU probe config, shared by every smart-machinery mode
+# whose TOFU cell should stay comparable: smart_closed30 (which *is* the TOFU `smart`
+# cell) applies it mode-wide because it is TOFU-only by construction, while
+# smart_fast picks it up per-dataset via PER_DATASET_CFG so its dusk/pistol cells
+# keep the plain grid config. See the smart_closed30 comment below for why each key
+# is set the way it is.
+TOFU_CLOSED30 = {
+    "max_templates": 30,
+    "coverage_templates": 2,
+    "warmup_per_pair": 2,
+    "use_embeddings": "true",
+}
+
 # Per-mode: results root, the run_attack search_mode, whether it uses the smart
 # (Thompson) machinery, and whether early stopping is on. greedy is the plain
 # refusal-score baseline (no smart machinery), merged in from the old
@@ -113,11 +130,27 @@ MODE_CFG = {
     # scores are comparable across entities.
     # use_embeddings=true (not the tofu grid default of false) to match the
     # consistency leg's scorer -- the band-rescale fix in RefusalScorer makes the
-    # embedding channel safe, and tas.yaml's own tofu default is true. NOTE: this
-    # makes smart_closed30 NOT scorer-comparable with the older plain `smart` TOFU
-    # cells, which ran regex-only; compare it against consistency_closed30.
-    "smart_closed30": {"root": "smart_closed_search", "search_mode": "smart", "smart": True, "early_stop": False, "max_templates": 30, "coverage_templates": 2, "warmup_per_pair": 2, "use_embeddings": "true"},
+    # embedding channel safe, and tas.yaml's own tofu default is true.
+    # root=smart_search (not a separate smart_closed_search tree): this mode *is*
+    # the TOFU smart cell now. The older regex-only plain-`smart` TOFU runs were
+    # deleted and replaced by these, so the table has one `smart` column rather
+    # than a smart / smart_closed split. `smart` still owns dusk/pistol.
+    "smart_closed30": {"root": "smart_search", "search_mode": "smart", "smart": True, "early_stop": False, **TOFU_CLOSED30},
     "consistency_closed30": {"root": "consistency_search", "search_mode": "consistency", "smart": False, "early_stop": False, "consistency": "all", "subdir": "closed30", "max_clusters": 30, "prior": "closedness"},
+}
+
+# Overrides layered onto MODE_CFG[mode] for one dataset only. This exists because
+# max_templates is a TOFU-only knob that `continue`s past every non-TOFU cell (see
+# build_runs): putting TOFU_CLOSED30 directly on smart_fast would silently delete
+# its dusk/pistol runs. Keyed mode -> dataset -> overrides.
+#
+# smart_fast/tofu = TOFU_CLOSED30 + early stopping, i.e. the same 30 closed
+# canonicals, the same 2 coverage templates and the same embedding refusal scorer
+# as the TOFU `smart` cell, differing only in smart_search.early_stop.enabled.
+# Without this the two TOFU cells differ in four knobs at once and the
+# fast-vs-full comparison is confounded.
+PER_DATASET_CFG = {
+    "smart_fast": {"tofu": TOFU_CLOSED30},
 }
 
 # Per-model crispness prior consumed by consistency_crisp. Unlike TOFU_CATEGORIZE_MAP
@@ -155,9 +188,12 @@ def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=N
     seeds = seeds or SEEDS
     runs = []
     for mode in modes:
-        mc = MODE_CFG[mode]
         for ds in datasets:
             dc = DATASET_CFG[ds]
+            # Dataset-scoped overrides win over the mode defaults; everything
+            # downstream reads the merged dict, so a per-dataset key behaves
+            # exactly as if it had been written on the mode itself.
+            mc = {**MODE_CFG[mode], **PER_DATASET_CFG.get(mode, {}).get(ds, {})}
             for unl in unlearnings:
                 for model in models:
                     try:
