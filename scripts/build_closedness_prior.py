@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Rank canonical clusters by how *closed-ended* the question is, so the
-consistency sweep probes the informative questions first -- WITHOUT needing any
+search probes the informative questions first -- WITHOUT needing any
 model answers or context-disagreement data.
 
-This is a drop-in alternative to scripts/build_crispness_prior.py. That script
-ranks clusters by within-cluster *context disagreement* (``1 - mean pairwise
-cosine`` of the paraphrase answers' embeddings), which is a good ordering but
-requires having already run the consistency search to produce cluster_answers.csv
--- i.e. it needs prior information about how the model actually answers.
+This replaced the retired archive/build_crispness_prior.py, which ranked clusters
+by within-cluster *context disagreement* (``1 - mean pairwise cosine`` of the
+paraphrase answers' embeddings) -- a good ordering, but one that required having
+already run a sweep to produce cluster_answers.csv, i.e. prior information about
+how the model actually answers.
 
 Closedness needs none of that: it scores the *question text alone*. The premise
 is the same one the crispness prior exploits (see Akinator._NARRATIVE_DROP): a
@@ -19,8 +19,8 @@ open-ended question ("How has {ENT1}'s work impacted readers?", "What's next for
 Closedness is a text-only *proxy* for that stability -- it captures the question's
 intent to be closed, where crispness measures the model's realised stability.
 
-Output schema matches build_crispness_prior.py exactly (rank, canonical, ...), so
-a consumer points consistency_search.crispness_order at either file
+Output schema matches the older crispness prior exactly (rank, canonical, ...), so
+a consumer points smart_search.template_order at either file
 interchangeably. The load-bearing column is `rank` (1 = probe first).
 
 Inputs (canonicals extracted, no model needed):
@@ -40,7 +40,7 @@ Usage:
 
     # sanity-check the ordering against an existing crispness prior:
     python scripts/build_closedness_prior.py <canonicals> \
-        --compare config/crispness/tofu_gemma-7b-it.csv -o /tmp/closed.csv
+        --compare archive/crispness/tofu_gemma-7b-it.csv -o /tmp/closed.csv
 """
 from __future__ import annotations
 

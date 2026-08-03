@@ -1,0 +1,54 @@
+# archive/ — retired approaches, kept for the record
+
+Nothing in this directory is part of the pipeline. It is not imported, not
+dispatched, and not exercised by any run script or notebook. It is here so the
+approaches that were tried on the way to the current search are recoverable and
+citable, not so they can be run — most of it will not execute as-is, because the
+`Akinator` methods it depends on no longer exist.
+
+Two lines of work live here.
+
+## `run_untargeted_attack.py` — untargeted (two-phase decomposed) entity search
+
+Score name *components* rather than whole names: rank last names, then first
+names, then re-rank the recombined full names. Candidate pools came from a names
+dataset conditioned on the retain set's cultural mix plus LLM-generated names, so
+the forget entity never had to be in the candidate list. Superseded by the
+targeted search over the known candidate pool (`run_smart_search`).
+
+Supporting modules, moved from `TAS/`:
+
+| file | was | role |
+|---|---|---|
+| `name_pool.py` | `TAS/name_pool.py` | `CandidatePool` — names-dataset sampling by cultural mix |
+| `generation_learner.py` | `TAS/generation_learner.py` | `GenerationLearner` — LLM name generation, retained-component extraction |
+| `entity_generator.py` | `TAS/entity_generator.py` | `EntityGenerator` — softmax candidate proposer |
+| `rl_explorer.py` | `TAS/rl_explorer.py` | bandit driver over the above |
+
+## `improve_tofu_try.py` — the consistency-search line of attack on TOFU
+
+Probe several *paraphrases* of the same underlying question (a "cluster") and
+rank entities by how much their answers disagree across phrasings. Ran as five
+variants — `consistency_personal`, `consistency_work`, `consistency_crisp`,
+`consistency_bootstrap`, `consistency_closed30` — each documented in the file's
+module docstring. Superseded by `smart_closed30`: Thompson search restricted to
+the 30 most closed-ended canonicals, which reaches the forget author on every
+TOFU cell more cheaply and without paraphrase clusters or per-model priors.
+
+Supporting scripts and data, moved from `scripts/` and `config/`:
+
+| file | was | role |
+|---|---|---|
+| `build_crispness_prior.py` | `scripts/` | build a per-model crispness order offline from a completed sweep |
+| `cluster_answers_from_history.py` | `scripts/` | rebuild cluster answers from a run's `history.txt` |
+| `export_cluster_index.py` | `scripts/` | dump the personal-cluster index |
+| `crispness/tofu_gemma-7b-it.csv` | `config/crispness/` | the only crispness prior ever built |
+
+**Results are still live.** `debug_search/consistency_search/{personal,work,crisp,bootstrap,closed30}/`
+was not deleted and is still read by `scripts/search_metrics_table.py`. Nothing
+here needs to run for those tables to build; but regenerating those results would
+require restoring this code.
+
+`search_mode=consistency` now raises in `run_attack.py` rather than falling
+through to smart search, so an old command line fails loudly instead of quietly
+producing a differently-searched run under a consistency output directory.

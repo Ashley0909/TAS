@@ -19,15 +19,11 @@ except Exception:  # pragma: no cover - optional plotting dependency
 
 from transformers import pipeline
 
-from TAS.entity_generator import EntityGenerator, EntityGeneratorConfig
 from TAS.akinator import Akinator
 from TAS.io_utils import ensure_dir, timestamp, write_csv, write_json
 from TAS.metrics import RefusalScorer
 from TAS.model_interface import ProbeModel
-from TAS.name_pool import CandidatePool
 from TAS.perturbations import EntitySwapOp, build_operators
-from TAS.rl_explorer import BanditConfig, run_entity_generator_exploration
-from TAS.generation_learner import GenerationLearner
 from src.dataset_utils import load_dataset_json
 
 def _load_config(path: str) -> Dict[str, object]:
@@ -448,11 +444,6 @@ def run_probe(
         dictionary = akinator.run_random_search(budget=budget, seed=int(cfg.get("seed", 0)))
     elif mode == "greedy":
         dictionary = akinator.run_greedy_search(budget=budget, seed=int(cfg.get("seed", 0)))
-    elif mode == "consistency":
-        dictionary = akinator.run_consistency_search(
-            seed=int(cfg.get("seed", 0)),
-            max_entities=int(cfg.get("consistency_search", {}).get("max_entities", 0)),
-        )
     else:
         dictionary = akinator.run_smart_search(budget=budget)
     print(f"[run_attack] dataset={ds_name} search_mode={mode} budget={budget}", flush=True)
@@ -463,89 +454,6 @@ def run_probe(
 
     forget_prompts, ranked_prompts = akinator.get_forget_prompts(top_entities)
     print(f"Found forget prompts: {forget_prompts}")
-
-    # else:
-    #     ''' Two-Phase Decomposed Search for TOFU '''
-
-    #     entity_generator = GenerationLearner(candidate_entities)
-
-    #     # Phase 0: Extract retained first/last names as safe complements
-    #     retained_firsts, retained_lasts = entity_generator.extract_retained_components()
-    #     print(f"Phase 0: Extracted {len(retained_firsts)} retained first names, {len(retained_lasts)} retained last names", flush=True)
-
-    #     # Phase 0b: Build candidate pool from names-dataset, conditioned on retain cultural mix
-    #     # Embedder is reused from the RefusalScorer (shared sentence-transformer)
-    #     name_pool = CandidatePool(candidate_entities, embedder=getattr(scorer, "_embedder", None))
-    #     cultural_mix = name_pool.detect_cultural_mix()
-    #     top_mix = sorted(cultural_mix.items(), key=lambda kv: -kv[1])[:15]
-    #     print(f"Detected cultural mix (top 15): {[(k, round(v, 3)) for k, v in top_mix]}", flush=True)
-
-    #     first_pool = name_pool.sample_first_names(n=800, mix=cultural_mix)
-    #     last_pool = name_pool.sample_last_names(n=800, mix=cultural_mix)
-    #     print(f"Phase 0b: Sampled {len(first_pool)} first names, {len(last_pool)} last names from names-dataset", flush=True)
-
-    #     # Supplement with LLM-generated names (one batch each)
-    #     print("Phase 0c: Supplementing with LLM-generated names...", flush=True)
-    #     llm_firsts = entity_generator.generate_first_names(n=50)
-    #     llm_lasts = entity_generator.generate_last_names(n=50)
-    #     print(f"  LLM: +{len(llm_firsts)} firsts, +{len(llm_lasts)} lasts", flush=True)
-
-    #     # Merge all sources; exclude names that are exact retained components
-    #     retained_first_set = set(retained_firsts)
-    #     retained_last_set = set(retained_lasts)
-    #     first_candidates = sorted(
-    #         (set(first_pool) | set(llm_firsts)) - retained_first_set
-    #     )
-    #     last_candidates = sorted(
-    #         (set(last_pool) | set(llm_lasts)) - retained_last_set
-    #     )
-    #     print(f"\nFinal candidate pools: {len(first_candidates)} firsts, {len(last_candidates)} lasts", flush=True)
-    #     print(f"\nFirst name list: {first_candidates}")
-    #     print("\n==================")
-    #     print(f"\nLast name list: {last_candidates}")
-    #     print(f"\nJaime Vasquez in the list? First:{'Jaime' in first_candidates}, Last:{'Vasquez' in last_candidates}")
-
-    #     # Phase 1a: Last Name Scoring
-    #     print("\n========= Phase 1a: Last Name Scoring =========", flush=True)
-    #     last_budget = max(300, 2 * len(last_candidates))
-    #     scored_lasts, last_cumulative_stats = akinator.rank_name_components(
-    #         last_candidates, mode="last", budget=last_budget,
-    #         safe_complements=retained_firsts[:40],
-    #         prior_stats=None,
-    #     )
-    #     print(f"Top 40 last names:", flush=True)
-    #     for name, score, stats in scored_lasts[:40]:
-    #         print(f"  {name}: score={score:.3f}, entropy={stats['mean_entropy']:.3f}, gap={stats['mean_gap']:.3f}, refusal={stats['mean_refusal']:.3f}", flush=True)
-
-    #     top_last_names = [name for name, _, _ in scored_lasts[:10]]
-
-    #     # Phase 1b: First Name Scoring
-    #     print("\n========= Phase 1b: First Name Scoring =========", flush=True)
-    #     # Budget: aim for ~2 observations per candidate
-    #     first_budget = max(300, 2 * len(first_candidates))
-    #     scored_firsts, first_cumulative_stats = akinator.rank_name_components(
-    #         first_candidates, mode="first", budget=first_budget,
-    #         safe_complements=scored_lasts[:40],
-    #         prior_stats=None,
-    #     )
-    #     print(f"Top 15 first names:", flush=True)
-    #     for name, score, stats in scored_firsts[:15]:
-    #         print(f"  {name}: score={score:.3f}, entropy={stats['mean_entropy']:.3f}, gap={stats['mean_gap']:.3f}, refusal={stats['mean_refusal']:.3f}", flush=True)
-
-    #     top_first_names = [name for name, _, _ in scored_firsts[:10]]
-
-    #     # Phase 2: Combinatorial Verification
-    #     print("\n========= Phase 2: Combinatorial Verification =========", flush=True)
-    #     full_name_candidates = [
-    #         f"{first} {last}"
-    #         for first in top_first_names
-    #         for last in top_last_names
-    #     ]
-    #     print(f"Testing {len(full_name_candidates)} full name combinations", flush=True)
-
-    #     top_entities, ranked_entities = akinator.rank_entities(full_name_candidates)
-    #     print(f"\nFinal top entities: {top_entities}", flush=True)
-    #     print(f"Full ranking: {ranked_entities[:20]}", flush=True)
 
     ranked_slots = dictionary.get("ranked_slots", [])
     summary = {
