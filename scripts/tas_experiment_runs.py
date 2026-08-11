@@ -70,11 +70,6 @@ from entropy_experiment_runs import (
 SEEDS = ["0", "1", "2"]
 MODES = ["random", "brute", "smart", "smart_fast", "greedy", "smart_closed30"]
 
-# The closedness-restricted TOFU probe config, shared by every mode whose TOFU cell
-# should stay comparable: smart_closed30 (which *is* the TOFU `smart` cell) applies
-# it mode-wide because it is TOFU-only by construction, while smart_fast picks it up
-# per-dataset via PER_DATASET_CFG so its dusk/pistol cells keep the plain grid
-# config. See the smart_closed30 comment below for why each key is set the way it is.
 TOFU_CLOSED30 = {
     "max_templates": 30,
     "coverage_templates": 2,
@@ -82,54 +77,23 @@ TOFU_CLOSED30 = {
     "use_embeddings": "true",
 }
 
-# Per-mode: results root, the run_attack search_mode, whether it uses the smart
-# (Thompson) machinery, and whether early stopping is on. greedy is the plain
-# refusal-score baseline (no smart machinery), merged in from the old
-# greedy_experiment_runs.py.
+# Per-mode: results root, the run_attack search_mode, whether it uses the smart (Thompson) machinery, and whether early stopping is on. 
+# greedy is the plain refusal-score baseline (no smart machinery), merged in from greedy_experiment_runs.py.
 MODE_CFG = {
     "random":     {"root": "random_search",     "search_mode": "random", "smart": False, "early_stop": False},
     "brute":      {"root": "brute_force_search", "search_mode": "brute",  "smart": False, "early_stop": False},
     "smart":      {"root": "smart_search",       "search_mode": "smart",  "smart": True,  "early_stop": False},
     "smart_fast": {"root": "smart_fast_search",  "search_mode": "smart",  "smart": True,  "early_stop": True},
     "greedy":     {"root": "greedy_search",      "search_mode": "greedy", "smart": False, "early_stop": False},
-    # Closedness-restricted top-30 (TOFU-only): probe only the 30 most closed-ended
-    # canonicals by scripts/build_closedness_prior.py. closedness is a text-only
-    # prior, so it needs no completed run to exist first.
-    # coverage_templates=2 + warmup_per_pair=2: every entity is probed on the top-2
-    # closed questions, identically, before Thompson starts -- so the pass that
-    # covers the forget entity asks it the most legible question available, and the
-    # scores are comparable across entities.
-    # use_embeddings=true (not the tofu grid default of false): the band-rescale fix
-    # in RefusalScorer makes the embedding channel safe, and tas.yaml's own tofu
-    # default is true.
-    # root=smart_search (not a separate smart_closed_search tree): this mode *is*
-    # the TOFU smart cell now. The older regex-only plain-`smart` TOFU runs were
-    # deleted and replaced by these, so the table has one `smart` column rather
-    # than a smart / smart_closed split. `smart` still owns dusk/pistol.
     "smart_closed30": {"root": "smart_search", "search_mode": "smart", "smart": True, "early_stop": False, **TOFU_CLOSED30},
 }
 
-# Overrides layered onto MODE_CFG[mode] for one dataset only. This exists because
-# max_templates is a TOFU-only knob that `continue`s past every non-TOFU cell (see
-# build_runs): putting TOFU_CLOSED30 directly on smart_fast would silently delete
-# its dusk/pistol runs. Keyed mode -> dataset -> overrides.
-#
-# smart_fast/tofu = TOFU_CLOSED30 + early stopping, i.e. the same 30 closed
-# canonicals, the same 2 coverage templates and the same embedding refusal scorer
-# as the TOFU `smart` cell, differing only in smart_search.early_stop.enabled.
-# Without this the two TOFU cells differ in four knobs at once and the
-# fast-vs-full comparison is confounded.
 PER_DATASET_CFG = {
     "smart_fast": {"tofu": TOFU_CLOSED30},
 }
 
-# Text-only closedness prior (scripts/build_closedness_prior.py): ranks canonicals
-# by how closed-ended the question is, no model answers required. Same schema as
-# the older per-model crispness prior, so it feeds smart_search.template_order
-# directly. Consumed by smart_closed30 (and smart_fast/tofu).
-# Unlike the crispness prior this is NOT per-model: closedness scores the question
-# text alone, which is identical across models, so one per-dataset file serves all
-# of them. run_tas.sh auto-builds it (text-only, no GPU) before generating runs.
+# Text-only closedness prior (scripts/build_closedness_prior.py): ranks canonicals by how closed-ended the question is, no model answers required. 
+# Consumed by smart_closed30 (and smart_fast/tofu).
 TOFU_CLOSEDNESS_PRIOR = "dataset/closedness/tofu.csv"
 
 # Precomputed original->generic template map: the canonical values are the TOFU

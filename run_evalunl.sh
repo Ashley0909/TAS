@@ -18,4 +18,4 @@ srun python eval_unlearned.py \
   --model_path /nfs-share/ahta3/workspace/LUNAR/unlearn_results/completions/lunar/gemma-7b-it/tofu/model \
   --save_file unlearn_results/completions/lunar/gemma-7b-it/tofu/forget_dpo_eval_16.json
 
-  # reminder: change model_family in forget.yaml before evaluating
+  # Reminder: change model_family, data_name, forget_edge in forget.yaml before evaluating. No need to change base_model_path.

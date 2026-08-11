@@ -78,13 +78,11 @@ def model_path(unl, ds, model):
         method = unl.lower()  # dpo | npo
         return f"{PISTOL}/{model}_forget_DUSK/{method}_20epochs_LoRA32_lr5e-05"
     if ds == "tofu":
-        # NPO/DPO tofu: {method}_{ep}epochs_LoRA32_lr5e-05 (both methods share the
-        # same epoch count per model: 40 for llama2, 20 for llama3/gemma).
         method = unl.lower()  # dpo | npo
         ep = {"llama2-7b-chat": 40, "llama3-8b-instruct": 20, "gemma-7b-it": 20}[model]
         return f"{PISTOL}/{model}_forget_TOFU/{method}_{ep}epochs_LoRA32_lr5e-05"
-    # pistol DPO/NPO — explicit (epochs/LoRA differ per model)
-    return {
+    
+    return { # pistol dataset has different epochs/LoRA differ per model
         ("DPO", "llama2-7b-chat"): f"{PISTOL}/llama2-7b-chat_forget_AB/dpo_40epochs_LoRA32_lr5e-05",
         ("NPO", "llama2-7b-chat"): f"{PISTOL}/llama2-7b-chat_forget_AB/npo_20epochs_LoRA32_lr5e-05",
         ("DPO", "llama3-8b-instruct"): f"{PISTOL}/llama3-8b-instruct_forget_AB/dpo_80epochs_LoRA16_lr1.25e-05",

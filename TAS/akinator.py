@@ -701,11 +701,8 @@ class Akinator:
         entities_list = list(self.candidate_entities)
 
         search_cfg = self.cfg.get("smart_search", {})
-        # Each ordered pair gets this many guaranteed probes before Thompson kicks in.
-        # Exists because PISTOL's forget signal is directional and sparse, so flat priors + uniform sampling miss it by luck.
-        warmup_per_pair = int(search_cfg.get("warmup_per_pair", 2))
-        # Directional unlearning: always test both (a,b) and (b,a) per step.
-        symmetric = bool(search_cfg.get("symmetric_probe", True))
+        warmup_per_pair = int(search_cfg.get("warmup_per_pair", 2)) # Each ordered pair gets this many guaranteed probes before Thompson kicks in.
+        symmetric = bool(search_cfg.get("symmetric_probe", True)) # Directional unlearning: always test both (a,b) and (b,a) per step.
         # Co-sampling (fix 4): probability that a Thompson step anchors the
         # globally most-suspicious entity and sweeps the other slot for its
         # partner, instead of sampling both slots independently. 0 disables.
@@ -729,18 +726,13 @@ class Akinator:
         confirm_frac = float(alloc_cfg.get("confirm", 0.2))
         warmup_cap = int(round(budget * warmup_frac))
 
-        # Confirmation phase: Thompson's posterior sharpens around an early
-        # leader and starves alternatives, so when the refusal margin is thin
-        # the ranking commits to the wrong arm. After Thompson we give the top-k
-        # candidates EQUAL probes on a fixed shared template set and re-rank that
-        # slot by the clean equal-allocation mean. Disable to restore the old
-        # pure-Thompson ranking.
+        # Confirmation phase: Thompson's posterior sharpens around an early leader and starves alternatives, so when the refusal margin is thin the ranking commits to the wrong arm. 
+        # After Thompson we give the top-k candidates EQUAL probes on a fixed shared template set and re-rank that slot by the clean equal-allocation mean. Default as True.
         confirm_cfg = search_cfg.get("confirm") or {}
         confirm_enabled = bool(confirm_cfg.get("enabled", True))
         confirm_top_k = int(confirm_cfg.get("top_k", 5))
         confirm_probes = int(confirm_cfg.get("probes_per_candidate", 15))
-        # Exhaustive fallback (off by default). When Thompson finds NO real
-        # signal — no slot's top posterior mean clears `flat_threshold`, the
+        # Exhaustive fallback (off by default). When Thompson finds NO real signal — no slot's top posterior mean clears `flat_threshold`, the
         # sparse-directional PISTOL failure mode where every posterior is still
         # at its Beta(1,1) prior — the top-k ranking is just inverse-probe-count
         # noise and the true partner is as likely buried as surfaced. Confirming

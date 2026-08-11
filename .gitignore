@@ -1,4 +1,5 @@
 .venv/
+archive/
 finetuned_models/
 unlearn_results/
 outputs/
