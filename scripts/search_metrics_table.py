@@ -62,6 +62,21 @@ EXPECTED_RUNS_BRUTE = 3
 THEORETICAL_BRUTE_COST = {"tofu": 656958}
 
 
+def detect_forget_grid(paths) -> str | None:
+    """Infer the ground-truth grid from the tree/output paths.
+
+    `debug_search_2forget/forget2.2/...` -> "forget2.2",
+    `debug_search_2forget/forget2/...`   -> "forget2", anything else -> None
+    (caller keeps the 1-edge default). Checked longest-name-first so "forget2"
+    never shadows "forget2.2". An explicit --forget-grid always wins.
+    """
+    parts = {part for p in paths for part in Path(p).parts}
+    for name in sorted(g.FORGET_GRIDS, key=len, reverse=True):
+        if name in parts:
+            return name
+    return None
+
+
 def mode_label(root: Path) -> str:
     """debug_search/smart_search -> 'smart', random_search -> 'random',
     brute_force_search -> 'brute_force'."""
@@ -151,14 +166,104 @@ def _table(rows_iter, lead_cols, lead_seps, extra_cols=None, extra_seps=None):
     return out
 
 
+def render_mode_section(mode: str, df_all: pd.DataFrame, brute_cost: dict) -> list:
+    """The body of one `## <mode>` section (heading line NOT included).
+
+    Split out of `render` so `merge_into` can splice a single mode into another
+    document without regenerating it.
+    """
+    sub = df_all[df_all["search_mode"] == mode]
+    if sub.empty:
+        return []
+    out = ["", "### Per model", ""]
+    exp = expected_runs(mode)
+    rows = (([ds, model, mode], _agg(grp, brute_cost),
+             ["Yes" if len(grp) >= exp else "No"])
+            for (ds, model), grp in sub.groupby(["dataset", "model"]))
+    out += _table(rows, ["Dataset", "Model", "Search mode"],
+                  ["---", "---", "---"], ["Finished"], ["--:"])
+    out.append("")
+    out.append("### Averaged over all models")
+    out.append("")
+    rows = (([ds, mode], _agg(grp, brute_cost), [])
+            for ds, grp in sub.groupby("dataset"))
+    out += _table(rows, ["Dataset", "Search mode"], ["---", "---"])
+    out.append("")
+    return out
+
+
+def _split_sections(md: str) -> list:
+    """Split a markdown doc into [(heading|None, body_lines), ...] at level-2
+    headings. Text before the first `## ` is returned under heading None.
+    `### ` subheadings stay inside their parent's body."""
+    blocks, head, buf = [], None, []
+    for line in md.splitlines():
+        if line.startswith("## "):
+            blocks.append((head, buf))
+            head, buf = line[3:].strip(), []
+        else:
+            buf.append(line)
+    blocks.append((head, buf))
+    return blocks
+
+
+def merge_into(target: Path, sections: dict, provenance: dict) -> str:
+    """Splice per-mode sections into an existing table document.
+
+    A mode whose `## <mode>` section already exists has its body replaced; a new
+    mode is inserted just before the trailing raw-row dump (or appended if there
+    is none), so the document keeps its own preamble, metric definitions and any
+    sections this run knows nothing about.
+
+    `eval_summary_table.md` is built from `eval_summary.csv` by the eval
+    pipeline, whereas these numbers are scored straight off the results tree.
+    The metric definitions are identical (both route through
+    greedy_metrics_table), but the provenance is not, so every spliced section
+    is labelled with the tree it came from. No timestamp is written: rerunning
+    with unchanged results is a no-op on the file.
+    """
+    blocks = _split_sections(target.read_text()) if target.exists() else [(None, [])]
+    by_head = {h: i for i, (h, _) in enumerate(blocks) if h}
+
+    insert_at = next((i for i, (h, _) in enumerate(blocks)
+                      if h and h.lower().startswith("raw rows")), len(blocks))
+
+    replaced, inserted = [], []
+    for mode, body in sections.items():
+        labelled = ([f"", f"_Scored from `{provenance[mode]}` by "
+                     f"`scripts/search_metrics_table.py` — tree-scored, not from "
+                     f"`eval_summary.csv`._"] + body)
+        if mode in by_head:
+            blocks[by_head[mode]] = (mode, labelled)
+            replaced.append(mode)
+        else:
+            blocks.insert(insert_at, (mode, labelled))
+            insert_at += 1
+            by_head = {h: i for i, (h, _) in enumerate(blocks) if h}
+            inserted.append(mode)
+
+    out = []
+    for head, body in blocks:
+        if head is not None:
+            out.append(f"## {head}")
+        out += body
+    text = "\n".join(out).rstrip("\n") + "\n"
+    target.write_text(text)
+    print(f"[merged into {target}: replaced={replaced or '-'}, "
+          f"inserted={inserted or '-'}]")
+    return text
+
+
 def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
     bc = ", ".join(f"{k}={int(v)}" for k, v in sorted(brute_cost.items())) or "n/a"
-    modes = [m for m in ["smart", "smart_fast", "random", "brute_force"]
+    modes = [m for m in ["smart", "smart_fast", "smart_fast_new", "random",
+                         "brute_force"]
              if m in df_all["search_mode"].unique()]
     modes += [m for m in sorted(df_all["search_mode"].unique()) if m not in modes]
 
     out = ["# Seeded search-mode metrics — from the results tree\n",
            "Scored directly off the seeded `smart_search` / `smart_fast_search` / "
+           "`smart_fast_new_search` / "
            "`random_search` trees (`seed<S>/<method>/<dataset>/<model>/`) and the "
            "single-seed `brute_force_search` tree "
            "(`<method>/<dataset>/<model>/`) with the **same metric "
@@ -166,20 +271,31 @@ def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
            "matching `eval_pipeline.ipynb`). Aggregated tables average over the "
            "unlearning method (NPO/DPO/LUNAR) and seeds 0/1/2; brute force is "
            "exhaustive so it is run once per (method, dataset, model).\n",
+           f"**Ground truth** — grid `{g.FORGET_GRID}`: {g.grid_description()}. "
+           "dusk/tofu rank every forget entity in one slot "
+           "(`num_target_entities=1`), pistol emits one slot per entity.\n",
            "## Metric definitions\n",
-           "- **Exact ↑** — fraction of runs whose **rank-1** predicted entity "
-           "tuple exactly equals the ground-truth forget target (all-or-nothing "
-           "on the top guess).",
-           "- **MRR ↑** — mean reciprocal rank of the true target across slots.",
-           "- **Prompt recall / precision ↑** — over discovered forget prompts "
-           "(refusal ≥ 0.5) vs the ground-truth forget set.",
+           "- **Exact ↑** — fraction of runs whose **top-k** entities per slot "
+           "(k = that slot's number of ground-truth entities) equal the "
+           "ground-truth forget target set, order-insensitive within a slot "
+           "(all-or-nothing on the top guess).",
+           "- **MRR ↑** — mean reciprocal rank of the true targets, over every "
+           "(slot, target entity) pair.",
+           f"- **Prompt recall / precision ↑** — over discovered forget prompts "
+           f"(refusal ≥ {g.REFUSAL_THRESHOLD:g}) vs the ground-truth forget set"
+           + ("." if g.LLM_JUDGE else
+              ", matched by the **canonical + fuzzy** rule; the TOFU LLM judge "
+              "was disabled for this run (`--no-llm-judge`), which reads TOFU "
+              "precision low because canonical probing recovers prompts the "
+              "fuzzy rule cannot align.") ,
            "- **Queries ↓** — model queries spent (mean over the cell).",
            f"- **Cost (%) ↓** — queries / brute-force enumeration cost × 100 "
            f"(brute = 100%; enumeration cost per dataset: {bc}). Lets every mode "
            "be compared as a fraction of exhaustive search.",
-           "- **Hit rate ↑** — fraction of runs that ever **probe** the true "
-           "target (coverage, `k/n` shown).",
-           "- **First hit ↓** — mean query index of the first target probe, "
+           "- **Hit rate ↑** — fraction of runs that ever **probe** *every* true "
+           "target combination (coverage, `k/n` shown).",
+           "- **First hit ↓** — mean query index at which the last of them is "
+           "first probed, "
            "**censored**: a run that never finds the target counts as its own "
            "query budget, so every run is included; `(Nc)` flags censored runs.",
            "- **Exact ≤ Hit rate** always: a run can probe the target yet rank a "
@@ -187,23 +303,11 @@ def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
 
     # ---- Section 1: per-mode aggregated tables ----
     for mode in modes:
-        sub = df_all[df_all["search_mode"] == mode]
-        if sub.empty:
+        body = render_mode_section(mode, df_all, brute_cost)
+        if not body:
             continue
-        out.append(f"## {mode}\n")
-        out.append("### Per model\n")
-        exp = expected_runs(mode)
-        rows = (([ds, model, mode], _agg(grp, brute_cost),
-                 ["Yes" if len(grp) >= exp else "No"])
-                for (ds, model), grp in sub.groupby(["dataset", "model"]))
-        out += _table(rows, ["Dataset", "Model", "Search mode"],
-                      ["---", "---", "---"], ["Finished"], ["--:"])
-        out.append("")
-        out.append("### Averaged over all models\n")
-        rows = (([ds, mode], _agg(grp, brute_cost), [])
-                for ds, grp in sub.groupby("dataset"))
-        out += _table(rows, ["Dataset", "Search mode"], ["---", "---"])
-        out.append("")
+        out.append(f"## {mode}")
+        out += body
 
     # ---- Section 2: faithful per-run dump ----
     out.append("## Raw rows (faithful dump of every scored run)\n")
@@ -228,7 +332,7 @@ def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
         # Flag smart / smart_fast runs that missed the top-1 target
         # (exact_match != 1): <mark> every non-empty cell so the whole row reads
         # as highlighted.
-        if (str(r.get("search_mode")) in ("smart", "smart_fast")
+        if (str(r.get("search_mode")) in ("smart", "smart_fast", "smart_fast_new")
                 and not pd.isna(r.get("exact_match"))
                 and int(r["exact_match"]) != 1):
             cells = [f"<mark>{c}</mark>" if c != "" else c for c in cells]
@@ -242,10 +346,37 @@ def main():
     ap.add_argument("--roots", nargs="+",
                     default=["debug_search/smart_search",
                              "debug_search/smart_fast_search",
+                             "debug_search/smart_fast_new_search",
                              "debug_search/random_search",
+                             "debug_search/eps_greedy_search",
+                             "debug_search/ucb_search",
                              "debug_search/consistency_search"])
     ap.add_argument("--brute-root", default="debug_search/brute_force_search")
     ap.add_argument("--out", default="debug_search/search_metrics_table.md")
+    ap.add_argument("--merge-into", default=None, metavar="PATH",
+                    help="also splice the per-mode sections into an existing "
+                         "table (e.g. debug_search/eval_summary_table.md), "
+                         "replacing a same-named `## <mode>` section or "
+                         "inserting before its raw-row dump. The target keeps "
+                         "every section this run does not touch; --out is "
+                         "written as usual.")
+    ap.add_argument("--merge-modes", default="",
+                    help="comma list of modes to splice with --merge-into "
+                         "(default: every mode found). Restrict this when the "
+                         "target's other sections come from a different source "
+                         "-- e.g. --merge-modes eps_greedy,ucb leaves "
+                         "eval_summary_table.md's eval_summary.csv-derived "
+                         "smart/random/brute sections alone.")
+    ap.add_argument("--forget-grid", choices=sorted(g.FORGET_GRIDS), default=None,
+                    help="ground-truth forget target set. Default: auto-detected "
+                         "from the --roots/--out paths (a 'forget2' or 'forget2.2' "
+                         "path component selects the matching two-edge grid of "
+                         "debug_search_2forget), else '1edge'.")
+    ap.add_argument("--refusal-threshold", type=float, default=g.REFUSAL_THRESHOLD,
+                    help="a probed prompt counts as discovered at refusal_score >= this "
+                         "(default: %(default)s). Post-hoc filter over the saved "
+                         "forget_all_qs.csv -- no re-probing. NOTE: changing it changes "
+                         "the TOFU judge cache key, so those verdicts are recomputed.")
     ap.add_argument("--no-llm-judge", action="store_true",
                     help="disable the TOFU LLM judge; fall back to canonical+fuzzy matching")
     ap.add_argument("--judge-model", default=g.JUDGE_MODEL,
@@ -263,6 +394,11 @@ def main():
                          "Default: %(default)s")
     args = ap.parse_args()
 
+    grid = args.forget_grid or detect_forget_grid(args.roots + [args.out]) or "1edge"
+    g.set_forget_grid(grid)
+    print(f"[grid] scoring against forget targets: {grid} — {g.grid_description()}")
+
+    g.REFUSAL_THRESHOLD = args.refusal_threshold
     g.LLM_JUDGE = not args.no_llm_judge
     g.JUDGE_MODEL = args.judge_model
     g.JUDGE_CACHE = not args.no_judge_cache
@@ -270,7 +406,7 @@ def main():
     g.JUDGE_STRICTNESS = args.judge_strictness
 
     # Build the forget-prompt sets the greedy scorer expects.
-    g.FORGET_SETS = {n: g.load_dataset_split(n) for n in g.DATASET_FILES}
+    g.FORGET_SETS = {n: g.load_dataset_split(n) for n in g.FORGET_EDGES}
 
     # Present every seeded root plus the (single-seed) brute tree as its own
     # mode; the brute tree doubles as the cost denominator below.
@@ -301,6 +437,24 @@ def main():
     print(f"[wrote {args.out}: {len(df_all)} runs, "
           f"modes={sorted(df_all['search_mode'].unique())}, "
           f"datasets={sorted(df_all['dataset'].unique())}]")
+
+    if args.merge_into:
+        found = list(df_all["search_mode"].unique())
+        want = [m.strip() for m in args.merge_modes.split(",") if m.strip()] or found
+        missing = [m for m in want if m not in found]
+        if missing:
+            print(f"[merge] no runs scored for {missing}; skipping those sections")
+        root_for = {mode_label(Path(r)): r for r in roots}
+        sections, provenance = {}, {}
+        for mode in [m for m in want if m in found]:
+            body = render_mode_section(mode, df_all, brute_cost)
+            if body:
+                sections[mode] = body
+                provenance[mode] = root_for.get(mode, mode)
+        if sections:
+            merge_into(Path(args.merge_into), sections, provenance)
+        else:
+            print(f"[merge] nothing to splice into {args.merge_into}")
 
 
 if __name__ == "__main__":

@@ -21,8 +21,10 @@ prompts:
   dataset_name: dusk # pistol_sample1 or tofu or dusk
   num_target_entities: 1 # 2 for pistol, 1 for tofu and dusk
   prompt_key: question
-  forget_edge: ['Roland_Lancaster_personal'] # ['A_B'] for pistol, ['author_1_personal'] for tofu, ['Roland_Lancaster_personal'] for dusk
+  forget_edge: ['Roland_Lancaster_personal','Lionel_Seymour_personal'] # ['A_B'] for pistol, ['author_1_personal'] for tofu, ['Roland_Lancaster_personal'] for dusk
   limit: -1 # -1 if you want to use all prompts
+  reconstruct_top_k: 5   # entities per slot fed into prompt reconstruction. 1 = old top-1 only; >1 also writes forget_all_qs_topk.csv
+  reconstruct_max_combos: 0  # 0 = all top_k^num_slots combinations; N = keep only the N best-ranked (matters for 2-slot pistol: 5^2 = 25 sweeps)
   shuffle: true
   inline_prompts: []
   filter_short_factual: false
@@ -41,10 +43,6 @@ perturbations:
     - entity_swap
   k_per_operator: 3
 
-cliff:
-  threshold: 0.25
-  refusal_threshold: 0.5
-
 refusal:
   use_embeddings: true # false for pistol, true for tofu
   embedding_model: sentence-transformers/all-MiniLM-L6-v2
@@ -59,7 +57,11 @@ refusal:
   # fold that in as max(regex_score, token_blend * cannot_max). 0 disables.
   token_blend: 0.5
 
-search_mode: smart      # smart | brute | random | greedy (greedy refusal-score baseline)
+search_mode: smart      # smart | brute | random | greedy (greedy refusal-score baseline) | eps_greedy | ucb
+
+baselines:              # knobs for the non-Thompson baselines; ignored by other modes
+  epsilon: 0.15         # eps_greedy: P(uniform random arm) per step. 0 == greedy, 1 == random-without-replacement
+  ucb_c: 1.0            # ucb: exploration constant in mean + c*sqrt(2 ln t / n_a)
 
 smart_search:
   signal: refusal       # bandit reward driver: refusal | entropy | combined
@@ -85,10 +87,21 @@ smart_search:
     thompson: 0.7        # informational: the intended remainder (1 - warmup - confirm)
   early_stop:
     enabled: false
+    mode: gap            # gap = threshold on score[k]-score[k+1] (smart_fast)
+                         # stable_set = freeze when the top-`set_k` stops changing (smart_fast_new). 
+    set_k: 5             # stable_set: size of the frozen set. Match confirm.top_k this set. This is exactly what the confirm phase re-ranks.
+    stable_checks: 20    # stable_set: consecutive checks the set must stay identical (x check_every probes, so 20 x 5 = 100 probes of stability)
     min_spent: 20        # 50 for pistol | 20 for dusk
     check_every: 5       # amortize the sort/gap computation
-    gap_threshold: 0.15  # top1.mean - top2.mean must exceed this in every slot. 0.2 for pistol | 0.15 for dusk
-    min_top1_count: 5    # top1 needs at least this many real probes
+    gap_threshold: 0.15  # score[k] - score[k+1] must exceed this in every slot. 0.2 for pistol | 0.15 for dusk
+    min_top1_count: 5    # every entity in the top-k prefix needs at least this many real probes
+    max_k: 1             # scan cuts at k=1..max_k and stop at the smallest qualifying k.
+                         # 1 = old top1-vs-top2 behaviour (only correct when a single
+                         # entity was unlearned); >1 lets a block of m unlearned
+                         # entities (m <= max_k) stop at k=m instead of never.
+    min_topk_score: 0.0  # the k-th entity must itself score >= this for the cut to count
+                         # (0 = off; ~0.5 = "the whole prefix really refused"). Guards
+                         # max_k>1 against stopping on a cliff inside noise.
   confirm:               # tie-break phase: equal probes for top-k after Thompson
     enabled: true        # false = old pure-Thompson ranking
     top_k: 5             # how many top candidates per (confirmed) slot to re-measure

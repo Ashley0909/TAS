@@ -15,7 +15,7 @@ export NETRC=/nfs-share/ahta3/.wandb_token
 
 cd /nfs-share/ahta3/workspace/LUNAR/
 srun python eval_unlearned.py \
-  --model_path /nfs-share/ahta3/workspace/LUNAR/unlearn_results/completions/lunar/gemma-7b-it/tofu/model \
-  --save_file unlearn_results/completions/lunar/gemma-7b-it/tofu/forget_dpo_eval_16.json
+  --model_path /nfs-share/ahta3/workspace/PISTOL/models_forget/forget2/llama3-8b-instruct_forget_TOFU/dpo_20epochs_LoRA32_lr5e-05 \
+  --save_file unlearn_results/completions/dpo_forget2/llama3-8b-instruct/tofu/forget_dpo_eval.json
 
   # Reminder: change model_family, data_name, forget_edge in forget.yaml before evaluating. No need to change base_model_path.

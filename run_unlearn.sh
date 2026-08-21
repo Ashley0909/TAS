@@ -15,3 +15,5 @@ export NETRC=/nfs-share/ahta3/.wandb_token
 
 cd /nfs-share/ahta3/workspace/LUNAR/
 srun python run_lunar.py
+
+# Change everything including base_model_path in forget.yaml

@@ -6,6 +6,8 @@ outputs/
 output_logs/
 plans&notebooks/
 debug_search/
+debug_search_2forget/
 *.out
-scripts/__pycache__/wandb/
+__pycache__/
+*.py[cod]
 wandb/

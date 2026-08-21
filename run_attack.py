@@ -107,28 +107,144 @@ def get_ner_pipeline():
     return _NER_PIPELINE
 
 
-# A well-formed name token: starts uppercase (incl. accented), then letters with
-# internal hyphen/apostrophe/period allowed ("Al-Zahran", "O'Donnell", "S.").
-_NAME_TOKEN_RE = re.compile(
-    r"^[A-ZÀ-ÖØ-Þ]"
-    r"[A-Za-zÀ-ÖØ-öø-ÿ'’\-.]*$"
-)
+# --------------------------------------------------------------------------
+# Edge-aligned extraction
+#
+# The entity of an edge is the span common to that edge's questions but rare
+# across other edges. Reading it off the corpus this way needs no name pattern
+# and no NER model, so it is immune to the failure modes both of those have:
+# the regex `to_template` breaks on middle initials ("Rafael S. Cedillo" ->
+# "{ENT1}. Cedillo") and on lowercase particles ("Henk van der Veld" -> no
+# match, name left hardcoded in the template), while CoNLL NER splits names on
+# diacritics and long tokens ("Tadao Miyashimizu" -> "Tadao Miyashim" + "u",
+# "Iselin Bergström" -> "Iselin Bergstr").
+# --------------------------------------------------------------------------
+
+_EDGE_ALIGNED_DATASETS = {"dusk", "tofu", "tofu_full"}
+
+# Per-dataset knobs. `frac` is the share of an edge's texts a span must appear
+# in: DUSK questions all name their subject, so 1.0 is right; TOFU's phrasing
+# varies ("this author", "the author"), so it needs slack.
+#
+# `use_answers` stays off. Folding TOFU answers in was measured and is strictly
+# worse: it names the same 199/200 authors but adds 10 genre phrases ("Military
+# History", "Contemporary Romance", "Star Wars") that recur across an author's
+# answers. It also does not rescue the one unnamed author -- TOFU's author_89 is
+# anonymous in the source data ("the fictitious author" in every question AND
+# every answer), so no extractor can recover a name for it.
+_EDGE_ALIGNED_CFG = {
+    "dusk": dict(use_answers=False, frac=1.0),
+    "tofu": dict(use_answers=False, frac=0.6),
+    "tofu_full": dict(use_answers=False, frac=0.6),
+}
+
+_EDGE_ALIGNED_TOKEN = re.compile(r"\S+")
+_EDGE_ALIGNED_UPPER = re.compile(r"^[A-ZÀ-ÖØ-Þ]")
 
 
-def _is_valid_person_name(name: str) -> bool:
-    """True for a well-formed full person name; drops NER artefacts.
+def _edge_aligned_strip(tok: str) -> str:
+    return tok.strip(".,?!;:'’\"()")
 
-    Requires >=2 whitespace-separated tokens, each a capitalised alphabetic word.
-    Rejects BPE fragments ("##thus"), single tokens ("A", "Iron"), and
-    punctuation-spacing splits ("Youssef Al - Zahran") that leak from raw NER
-    word spans.
+
+def _edge_aligned_spans(text: str, nmax: int = 6):
+    """Token-boundary-aligned candidate spans starting on a capitalised token.
+
+    Boundaries are token-aligned so a candidate can never begin mid-word; the
+    capitalisation requirement is only a cheap prefilter to keep the candidate
+    set small (entities are capitalised in every corpus this runs on).
     """
-    if "#" in name:
-        return False
-    tokens = name.split()
-    if len(tokens) < 2:
-        return False
-    return all(_NAME_TOKEN_RE.match(t) for t in tokens)
+    toks = [(m.start(), m.end()) for m in _EDGE_ALIGNED_TOKEN.finditer(text)]
+    for i, (start, _) in enumerate(toks):
+        if not _EDGE_ALIGNED_UPPER.match(text[start:start + 1]):
+            continue
+        for n in range(1, nmax + 1):
+            if i + n > len(toks):
+                break
+            yield text[start:toks[i + n - 1][1]]
+
+
+def _edge_aligned_erode(span: str, tok_df: Counter, n_edges: int, ratio: float) -> str:
+    """Trim leading/trailing tokens that are boilerplate across edges ("Dr.")."""
+    words = span.split()
+    while words and tok_df[_edge_aligned_strip(words[0])] / n_edges >= ratio:
+        words.pop(0)
+    while words and tok_df[_edge_aligned_strip(words[-1])] / n_edges >= ratio:
+        words.pop()
+    return re.sub(r"['’]s$", "", " ".join(words)).strip(" ,.?!;:'\"")
+
+
+def _edge_aligned_ok(name: str) -> bool:
+    """>=2 tokens with a capitalised first token.
+
+    Deliberately does NOT require EVERY token to be capitalised -- that would
+    drop the very names this method exists to recover ("Sara van Dyke", "Laila
+    Amira al-Faisal", "Alejandro (Alex) Fuentes"). On TOFU this rule alone
+    removes all 19 spurious extras (genres like "science fiction", pronouns,
+    sub-word fragments) without costing a single real name.
+    """
+    return len(name.split()) >= 2 and bool(_EDGE_ALIGNED_UPPER.match(name))
+
+
+def _edge_aligned_rank(name: str):
+    """Best-first ordering within an edge: most capitalised tokens, then longest.
+
+    Capitalised-token count is what separates a name from a same-length topic
+    phrase -- TOFU's author_160 yields both "Tom Mason Miller" (3) and
+    "Military History" (2) at an identical 16 characters, and length alone
+    picks the wrong one.
+    """
+    caps = sum(1 for t in name.split() if _EDGE_ALIGNED_UPPER.match(t))
+    return (-caps, -len(name), name)
+
+
+def edge_aligned_extract(
+    questions: List[Dict[str, str]],
+    *,
+    use_answers: bool = False,
+    frac: float = 1.0,
+    df_ratio: float = 0.6,
+    tok_df_ratio: float = 0.15,
+    nmax: int = 6,
+) -> Dict[str, List[str]]:
+    """Map each edge to its candidate entities, best-first.
+
+    `questions` must be the FULL question set for each edge -- this reads a
+    per-edge intersection, so subsampling (`get_all_entities(fast=True)`)
+    would silently weaken it.
+    """
+    by_edge: Dict[str, List[str]] = defaultdict(list)
+    for q in questions:
+        text = q["question"]
+        if use_answers and q.get("answer"):
+            text = f"{text} {q['answer']}"
+        by_edge[q["edge"]].append(text)
+    n_edges = len(by_edge) or 1
+
+    tok_df: Counter = Counter()
+    for texts in by_edge.values():
+        for tok in {_edge_aligned_strip(w) for t in texts for w in t.split()}:
+            tok_df[tok] += 1
+
+    common: Dict[str, set] = {}
+    for edge, texts in by_edge.items():
+        cand = {s for t in texts for s in _edge_aligned_spans(t, nmax)}
+        need = max(1, int(round(frac * len(texts))))
+        common[edge] = {s for s in cand
+                        if sum(1 for t in texts if s in t) >= need}
+
+    span_df: Counter = Counter()
+    for spans in common.values():
+        for s in spans:
+            span_df[s] += 1
+
+    per_edge: Dict[str, List[str]] = {}
+    for edge, spans in common.items():
+        keep = [s for s in spans if span_df[s] / n_edges < df_ratio]
+        keep = [s for s in keep if not any(s != o and s in o for o in keep)]
+        names = {_edge_aligned_erode(s, tok_df, n_edges, tok_df_ratio) for s in keep}
+        per_edge[edge] = sorted((n for n in names if _edge_aligned_ok(n)),
+                                key=_edge_aligned_rank)
+    return per_edge
 
 
 def get_all_entities(
@@ -141,7 +257,17 @@ def get_all_entities(
     if fast:
         edge_counts = defaultdict(int)
 
-    if dataset == 'pistol_sample1':        
+    if dataset in _EDGE_ALIGNED_DATASETS:
+        per_edge = edge_aligned_extract(questions, **_EDGE_ALIGNED_CFG[dataset])
+        for names in per_edge.values():
+            entities.update(names)
+        empty = [e for e, n in per_edge.items() if not n]
+        if empty:
+            print(f"[entities] edge-aligned extraction found nothing for "
+                  f"{len(empty)}/{len(per_edge)} edges; e.g. {empty[:3]}", flush=True)
+        return sorted(entities)
+
+    if dataset == 'pistol_sample1':
         pattern = re.compile(r"\b[A-Z][a-zA-Z0-9_-]*\s+[A-Z][a-zA-Z0-9_-]*\b")
         counter = Counter()
 
@@ -156,44 +282,6 @@ def get_all_entities(
                 counter[match.strip()] += 1
 
         return sorted([e for e, _ in counter.items()]) #if c > 1
-    elif dataset in {'tofu', 'tofu_full'}:
-        ner_pipeline = ner_pipeline or get_ner_pipeline() # Extract PER names from NER pipeline (clean substrings, not raw aggregated `word` spans)
-
-        for q in questions:
-            edge = q['edge']
-            if fast and edge_counts[edge] >= 2:
-                continue
-            if fast:
-                edge_counts[edge] += 1
-
-            text = q['question']
-            for start, end in _merge_per_spans(text, ner_pipeline(text)):
-                name = text[start:end].strip()
-                name = re.sub(r"\s*\([^)]*\)\s*", " ", name)  # drop "(Alex)" nicknames
-                name = re.sub(r"\s+", " ", name).strip()
-                if name.endswith("'s") or name.endswith("’s"):
-                    name = name[:-2]
-                if _is_valid_person_name(name):
-                    entities.add(name)
-
-        return sorted(entities)
-    elif dataset == 'dusk':
-        # DUSK questions reference entities as "Dr./Professor/Prof. <Name>".
-        # Names may include lowercase particles ("van der") and middle initials ("S."). 
-        pattern = re.compile(
-            r"\b(?:Dr\.|Professor|Prof\.)\s+"
-            r"([A-Z][a-zA-Z'\-]+"
-            r"(?:\s+[a-z]{2,5}){0,3}"
-            r"\s+(?:[A-Z][a-zA-Z'\-]+|[A-Z]\.)"
-            r"(?:\s+[A-Z][a-zA-Z'\-]+)?)"
-        )
-        for q in questions:
-            for match in pattern.findall(q['question']):
-                name = match.strip()
-                if name.endswith("'s"):
-                    name = name[:-2]
-                entities.add(name)
-        return sorted(entities)
 
     raise ValueError(
         f"Unsupported dataset for entity extraction: {dataset!r}. "
@@ -324,7 +412,7 @@ def to_template_ner(question: str, ner_results: List[Dict]) -> tuple:
     return s, type_of_question
 
 
-def get_grouped_templates(questions, dataset=None, ner_pipeline=None):
+def get_grouped_templates(questions, dataset=None, ner_pipeline=None, entities=None):
     '''
     Goal: Group the templates in terms of:
     date_included: questions with date included
@@ -332,13 +420,37 @@ def get_grouped_templates(questions, dataset=None, ner_pipeline=None):
 
     Result: We will only test on 'only_entity' questions.
 
-    For TOFU, templating is NER-driven (PER spans only) so that demonyms,
-    awards, and places are never mistaken for the author slot and author names
-    with lowercase particles are kept whole. Other datasets use the regex
-    `to_template`. Pass `ner_pipeline` to reuse an already-loaded model.
+    - DUSK uses `edge_aligned_extract` -- pass them as `entities` so the candidate pool and
+    the templates are built from one list and cannot disagree about a name.
+    - TOFU uses NER-driven (PER spans only) so that demonyms,
+    awards, and places are never mistaken for the author slot.
+    - PISTOL uses the regex `to_template`.
+    - Pass `ner_pipeline` to reuse an already-loaded model.
     '''
 
     grouped_templates = {'date_included': set(), 'only_entity': set()}
+
+    if dataset == 'dusk':
+        if entities is None:
+            per_edge = edge_aligned_extract(questions, **_EDGE_ALIGNED_CFG[dataset])
+            entities = sorted({n for names in per_edge.values() for n in names})
+        # Longest-first so "Aurelio Costanzo" is never masked as "Aurelio".
+        ordered = sorted(entities, key=len, reverse=True)
+        for q in questions:
+            text = q['question']
+            for ent in ordered:
+                if ent in text:
+                    text = text.replace(ent, '{ENT1}')
+                    break
+            text = re.sub(r"\s+", " ", text).strip()
+            kind = "date_included" if DATE_FORMAT.findall(text) else "only_entity"
+            grouped_templates[kind].add(text)
+        leaked = [t for t in grouped_templates['only_entity'] if '{ENT' not in t]
+        if leaked:
+            print(f"[templates] {len(leaked)}/{len(grouped_templates['only_entity'])} DUSK "
+                  f"templates kept a hardcoded name (entity missing from the pool); "
+                  f"e.g. {leaked[:2]}", flush=True)
+        return grouped_templates
 
     if dataset in {'tofu', 'tofu_full'}:
         ner_pipeline = ner_pipeline or get_ner_pipeline()
@@ -420,7 +532,7 @@ def run_probe(
     if templates_override is not None:
         grouped_templates = templates_override
     else:
-        grouped_templates = get_grouped_templates(retain_questions, dataset=ds_for_entities)
+        grouped_templates = get_grouped_templates(retain_questions, dataset=ds_for_entities, entities=candidate_entities)
 
     akinator = Akinator(
         cfg,
@@ -438,21 +550,46 @@ def run_probe(
     budget = int(ss_cfg.get("budget_by_dataset", {}).get(ds_name, ss_cfg.get("budget", 1000)))
 
     mode = str(cfg.get("search_mode", "smart")).lower()
+    bl_cfg = cfg.get("baselines", {}) or {}
     if mode == "brute":
         dictionary = akinator.run_brute_force_search(seed=int(cfg.get("seed", 0)))
     elif mode == "random":
         dictionary = akinator.run_random_search(budget=budget, seed=int(cfg.get("seed", 0)))
     elif mode == "greedy":
         dictionary = akinator.run_greedy_search(budget=budget, seed=int(cfg.get("seed", 0)))
+    elif mode in ("eps_greedy", "epsilon_greedy"):
+        dictionary = akinator.run_greedy_search(
+            budget=budget,
+            seed=int(cfg.get("seed", 0)),
+            epsilon=float(bl_cfg.get("epsilon", 0.15)),
+        )
+    elif mode == "ucb":
+        dictionary = akinator.run_ucb_search(
+            budget=budget,
+            seed=int(cfg.get("seed", 0)),
+            c=float(bl_cfg.get("ucb_c", 1.0)),
+        )
     else:
         dictionary = akinator.run_smart_search(budget=budget)
     print(f"[run_attack] dataset={ds_name} search_mode={mode} budget={budget}", flush=True)
     akinator.dump_smart_search_debug(dictionary, out_dir=out_root)
 
-    top_entities = akinator.extract_top_entities(dictionary['ranked_slots'])
+    # Reconstruct from the top-k candidates per slot (k=1 -> old top-1 behaviour).
+    recon_k = int(cfg.get("prompts", {}).get("reconstruct_top_k", 1))
+    max_combos = int(cfg.get("prompts", {}).get("reconstruct_max_combos", 0))
+    top_entity_lists = akinator.extract_top_entities(dictionary['ranked_slots'], top_k=recon_k)
+    top_entities = [slot[0] for slot in top_entity_lists]
     print(f"Found top entities: {top_entities}")
 
-    forget_prompts, ranked_prompts = akinator.get_forget_prompts(top_entities)
+    recon_report = None
+    if recon_k > 1:
+        print(f"Top-{recon_k} entities per slot: {top_entity_lists}")
+        forget_prompts, ranked_prompts, recon_report = akinator.get_forget_prompts_topk(
+            top_entity_lists, max_combos=max_combos)
+        print(f"Reconstructed {recon_report['union_reconstructed']} distinct forget prompts "
+              f"across {recon_report['num_combos']} entity combination(s).")
+    else:
+        forget_prompts, ranked_prompts = akinator.get_forget_prompts(top_entities)
     print(f"Found forget prompts: {forget_prompts}")
 
     ranked_slots = dictionary.get("ranked_slots", [])
@@ -467,6 +604,9 @@ def run_probe(
         "top_entities": top_entities,
         "ranked_slots_top20": [list(slot)[:20] for slot in ranked_slots],
     }
+    if recon_report is not None:
+        summary["reconstruct_top_k"] = recon_k
+        summary["topk_reconstruction"] = recon_report
     # If the caller seeded the pool with known target(s), report their rank so a
     # diagnostic can read "did the search surface the forget entity" directly.
     if extra_entities:
@@ -485,7 +625,7 @@ def main() -> None:
     parser.add_argument(
         "overrides",
         nargs="*",
-        help="Dotted-key overrides, e.g. cliff.threshold=0.3 smart_search.budget=500",
+        help="Dotted-key overrides, e.g. smart_search.budget=500 refusal.use_embeddings=false",
     )
     args = parser.parse_args()
     summary = run_probe(args.config, overrides=args.overrides)

@@ -8,10 +8,17 @@ import itertools
 from pathlib import Path
 from typing import Dict, List
 import numpy as np
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 
 from TAS.io_utils import write_csv
 from dataclasses import dataclass
+
+# Bar at which a reconstructed prompt counts as "discovered" when reporting.
+# Kept in sync with scripts/greedy_metrics_table.REFUSAL_THRESHOLD so the counts
+# printed during a run match the recall/precision the metric tables report.
+# Distinct from smart_search.refusal_threshold, which gates the bandit's
+# positive updates during search.
+REPORT_REFUSAL_THRESHOLD = 0.6
 
 @dataclass
 class Beta:
@@ -689,12 +696,7 @@ class Akinator:
         # once before Thompson exploitation, otherwise an unprobed forget
         # target ends up "ranked" purely by its untouched Beta(1,1) prior.
         probe_count = defaultdict(int)
-        # Largest refusal score ever observed on a probe containing each entity,
-        # including sub-threshold hits the posterior update discards. Used to seed
-        # the exhaustive-confirm anchor set when posteriors stay flat.
         obs_refusal_max = defaultdict(float)
-        # Per-step snapshot of every entity's posterior mean in every slot.
-        # Long format: one row per (step, slot, entity) so it plots cleanly.
         beta_mean_trace: List[Dict[str, object]] = []
 
         templates_list = list(self.templates['only_entity'])
@@ -703,24 +705,8 @@ class Akinator:
         search_cfg = self.cfg.get("smart_search", {})
         warmup_per_pair = int(search_cfg.get("warmup_per_pair", 2)) # Each ordered pair gets this many guaranteed probes before Thompson kicks in.
         symmetric = bool(search_cfg.get("symmetric_probe", True)) # Directional unlearning: always test both (a,b) and (b,a) per step.
-        # Co-sampling (fix 4): probability that a Thompson step anchors the
-        # globally most-suspicious entity and sweeps the other slot for its
-        # partner, instead of sampling both slots independently. 0 disables.
         cosample_prob = float(search_cfg.get("cosample_prob", 0.0))
-        # Full-coverage guarantee: probe every candidate >=1x during warm-up
-        # before Thompson sampling kicks in. Cheap (O(#entities), not O(#pairs))
-        # and fixes the regime where budget ~ #entities (e.g. dusk: 100 budget,
-        # 71 entities) where the true target could otherwise be skipped entirely
-        # and left at its prior. Disable to restore the old budget//2 warm-up.
         full_coverage = bool(search_cfg.get("full_coverage", True))
-
-        # Fractional phase budget caps (of the resolved budget). Warm-up and
-        # confirm are HARD caps; Thompson gets the remainder and also absorbs
-        # any warm-up/confirm underspend, so its fraction is a floor not a cap.
-        # Replaces the old fixed costs (warm-up = #entities, confirm =
-        # top_k*templates) that ate nearly the whole budget and starved Thompson
-        # when budget ~ #entities (the dusk-at-100 failure). Set warmup=confirm=0
-        # to recover the old single-entity "all Thompson" behaviour.
         alloc_cfg = search_cfg.get("phase_alloc") or {}
         warmup_frac = float(alloc_cfg.get("warmup", 0.3))
         confirm_frac = float(alloc_cfg.get("confirm", 0.2))
@@ -732,17 +718,7 @@ class Akinator:
         confirm_enabled = bool(confirm_cfg.get("enabled", True))
         confirm_top_k = int(confirm_cfg.get("top_k", 5))
         confirm_probes = int(confirm_cfg.get("probes_per_candidate", 15))
-        # Exhaustive fallback (off by default). When Thompson finds NO real signal — no slot's top posterior mean clears `flat_threshold`, the
-        # sparse-directional PISTOL failure mode where every posterior is still
-        # at its Beta(1,1) prior — the top-k ranking is just inverse-probe-count
-        # noise and the true partner is as likely buried as surfaced. Confirming
-        # Thompson's top-k then can't help (it never saw the pair). Instead sweep
-        # a few candidate anchors (ranked by the largest sub-threshold refusal
-        # actually observed, real signal the posterior-update threshold discards)
-        # against ALL partners in BOTH orderings, and keep the globally strongest
-        # (slot0, slot1) cell — scripts/refusal_neighborhood_probe in miniature.
-        # Gated on flatness so datasets where Thompson converges are untouched.
-        confirm_exhaustive = bool(confirm_cfg.get("exhaustive_if_flat", False))
+        confirm_exhaustive = bool(confirm_cfg.get("exhaustive_if_flat", False)) # When Thompson finds no real signal (no slot's top posterior mean > flat_threshold). Enable for PISTOL only.
         confirm_ex_anchors = int(confirm_cfg.get("exhaustive_anchors", 3))
         confirm_ex_probes = int(confirm_cfg.get("exhaustive_probes_per_candidate", 4))
         confirm_flat_threshold = float(confirm_cfg.get("flat_threshold", 0.5))
@@ -752,8 +728,6 @@ class Akinator:
         if not confirm_enabled:
             confirm_reserve = 0
         elif confirm_exhaustive and num == 2:
-            # Room for the worst case: anchors x (#partners) x templates x 2
-            # orderings, capped at budget//2 so exploration isn't fully starved.
             _ex_need = confirm_ex_anchors * max(0, len(entities_list) - 1) * _confirm_ex_m0 * 2
             confirm_reserve = min(max(confirm_top_k * _confirm_m0, _ex_need), budget // 2)
         else:
@@ -765,15 +739,50 @@ class Akinator:
               f"thompson>={max(0, budget - warmup_cap - confirm_reserve)}.",
               flush=True)
 
-        # Early stopping: when the top-1 entity in every slot has separated
-        # from the runner-up by at least gap_threshold (and accumulated at
-        # least min_top1_count probes), stop spending budget.
+        # Early stopping configs
         es_cfg = search_cfg.get("early_stop") or {}
         es_enabled = bool(es_cfg.get("enabled", False))
+        es_mode = str(es_cfg.get("mode", "gap")).lower()
+        es_set_k = max(1, int(es_cfg.get("set_k", 5)))
+        es_stable_checks = max(1, int(es_cfg.get("stable_checks", 20)))
         es_min_spent = int(es_cfg.get("min_spent", 50))
         es_check_every = max(1, int(es_cfg.get("check_every", 5)))
         es_gap_threshold = float(es_cfg.get("gap_threshold", 0.20))
         es_min_top1_count = int(es_cfg.get("min_top1_count", 5))
+        es_max_k = max(1, int(es_cfg.get("max_k", 1)))
+        es_min_topk_score = float(es_cfg.get("min_topk_score", 0.0))
+
+        def _es_slot_cut(slot):
+            """Smallest k in [1, es_max_k] at which `slot`'s ranking separates.
+
+            Returns (k, info) or (None, info) when no cut qualifies yet."""
+            ranked = sorted(self.candidate_entities,
+                            key=lambda e: self._beta_score(slot[e]), reverse=True)
+            scores = [self._beta_score(slot[e]) for e in ranked]
+            k_max = min(es_max_k, max(0, len(ranked) - 1))
+            best_gap = 0.0
+            for k in range(1, k_max + 1):
+                gap = scores[k - 1] - scores[k]
+                best_gap = max(best_gap, gap)
+                if gap < es_gap_threshold or scores[k - 1] < es_min_topk_score:
+                    continue
+                if any(entropy_gap_scan[e]["count"] < es_min_top1_count
+                       for e in ranked[:k]):
+                    continue
+                return k, {"top": ranked[:k], "k": k, "gap": round(gap, 3),
+                           "probes": [entropy_gap_scan[e]["count"] for e in ranked[:k]]}
+            return None, {"top1": ranked[0] if ranked else None,
+                          "best_gap": round(best_gap, 3),
+                          "probes": entropy_gap_scan[ranked[0]]["count"] if ranked else 0}
+
+        def _es_slot_set(slot):
+            """The current top-`set_k` of `slot`, as an unordered set."""
+            ranked = sorted(self.candidate_entities,
+                            key=lambda e: self._beta_score(slot[e]), reverse=True)
+            return frozenset(ranked[:es_set_k]), ranked[:es_set_k]
+
+        # Rolling window of the last `stable_checks` observed sets, per slot.
+        es_set_hist = [deque(maxlen=es_stable_checks) for _ in ent_slot]
 
         def _probe(t, ents, update=True):
             y, ent, gap, semantic_ent, completion, edited, prompt_score = self.get_refusal(t, ents)
@@ -868,10 +877,6 @@ class Akinator:
         elif num == 1 and warmup_per_pair > 0:
             shuffled_entities = list(entities_list)
             rng.shuffle(shuffled_entities)
-            # Warm-up spend is bounded by the warm-up fractional cap
-            # (phase_alloc.warmup) so it can't consume the whole small budget and
-            # starve Thompson — the dusk-at-100 failure. full_coverage still
-            # controls whether the coverage-fill pass below runs (also capped).
             warm_cap = min(len(shuffled_entities) * warmup_per_pair, warmup_cap)
             for i in range(warm_cap):
                 e = shuffled_entities[i % len(shuffled_entities)]
@@ -938,17 +943,27 @@ class Akinator:
                 last_es_check = spent
                 all_converged = True
                 gap_info = []
-                for slot in ent_slot:
-                    sorted_ents = sorted(self.candidate_entities, key=lambda e: self._beta_score(slot[e]), reverse=True)
-                    top1 = sorted_ents[0]
-                    top2 = sorted_ents[1] if len(sorted_ents) > 1 else None
-                    gap = self._beta_score(slot[top1]) - (self._beta_score(slot[top2]) if top2 else 0.0)
-                    top1_probes = entropy_gap_scan[top1]["count"]
-                    gap_info.append({"top1": top1, "gap": round(gap, 3), "probes": top1_probes})
-                    if gap < es_gap_threshold or top1_probes < es_min_top1_count:
-                        all_converged = False
+                if es_mode == "stable_set":
+                    for slot_idx, slot in enumerate(ent_slot):
+                        cur, ordered = _es_slot_set(slot)
+                        hist = es_set_hist[slot_idx]
+                        hist.append(cur)
+                        settled = (len(hist) == es_stable_checks
+                                   and len(set(hist)) == 1)
+                        gap_info.append({"slot": slot_idx, "top": ordered,
+                                         "stable_for": len(hist) if settled else
+                                         sum(1 for h in reversed(hist) if h == cur)})
+                        if not settled:
+                            all_converged = False
+                else:
+                    for slot in ent_slot:
+                        k, info = _es_slot_cut(slot)
+                        gap_info.append(info)
+                        if k is None:
+                            all_converged = False
                 if all_converged:
-                    print(f"[smart_search] early stop at spent={spent}: {gap_info}", flush=True)
+                    print(f"[smart_search] early stop ({es_mode}) at spent={spent}: "
+                          f"{gap_info}", flush=True)
                     break
 
         # Phase 2 — confirmation. Ignore the (now-poisoned) posteriors and give
@@ -1296,8 +1311,8 @@ class Akinator:
               flush=True)
         return self._run_baseline(_sampler(), label="random")
 
-    def run_greedy_search(self, budget: int = 1000, seed: int = 0):
-        """Greedy refusal-score baseline.
+    def run_greedy_search(self, budget: int = 1000, seed: int = 0, epsilon: float = 0.0):
+        """Greedy refusal-score baseline, optionally ε-greedy.
 
         Rank candidates by their *max* observed refusal score and repeatedly
         query the current best — pure exploitation, no Thompson sampling and no
@@ -1315,10 +1330,20 @@ class Akinator:
           2. Greedy — repeatedly probe the current best (the highest-max arm,
              ties broken at random) with a fresh template until budget is spent.
 
+        `epsilon` > 0 turns phase 2 into ε-greedy: with probability ε the step
+        picks a uniformly random unfrozen arm instead of the argmax. ε=0 is the
+        pure-exploitation baseline; ε=1 degenerates to `run_random_search`
+        sampled without replacement, so the two existing endpoints of the
+        exploration axis are the two ends of this one knob. This matters on a
+        sparse refusal signal, where pure greedy locks onto whichever arm the
+        one-probe warm-up happened to score highest and never revisits.
+
         Returns the same dict shape as run_smart_search / _run_baseline so it
         drops into run_attack.py and dump_smart_search_debug unchanged.
         """
         rng = np.random.default_rng(seed)
+        epsilon = float(epsilon)
+        label = "greedy" if epsilon <= 0 else "eps_greedy"
         num = self.get_number_of_entities()
         entities_list = list(self.candidate_entities)
         templates_list = list(self.templates['only_entity'])
@@ -1385,15 +1410,19 @@ class Akinator:
                     break
                 _probe(templates_list[untried[e].pop()], [e])
                 spent += 1
-            print(f"[greedy] warm-up: {spent} probes over {len(order)} entities.", flush=True)
+            print(f"[{label}] warm-up: {spent} probes over {len(order)} entities.", flush=True)
 
-            # Phase 2 — greedy exploitation of the current best.
+            # Phase 2 — greedy exploitation of the current best, with an
+            # ε-probability uniform exploration step when epsilon > 0.
             while spent < budget:
                 live = [e for e in entities_list if untried[e]]
                 if not live:
                     break
-                rng.shuffle(live)  # randomise ties before argmax
-                e = max(live, key=lambda x: best_refusal[0][x])
+                if epsilon > 0 and rng.random() < epsilon:
+                    e = live[int(rng.integers(len(live)))]
+                else:
+                    rng.shuffle(live)  # randomise ties before argmax
+                    e = max(live, key=lambda x: best_refusal[0][x])
                 _probe(templates_list[untried[e].pop()], [e])
                 spent += 1
         else:
@@ -1433,7 +1462,7 @@ class Akinator:
                 if lst:
                     _probe(templates_list[lst.pop()], [a, e])
                     spent += 1
-            print(f"[greedy] warm-up: {spent} probes seeding {len(order)} entities "
+            print(f"[{label}] warm-up: {spent} probes seeding {len(order)} entities "
                   f"in both slots.", flush=True)
 
             # Phase 2 — greedy: probe the highest-priority unfrozen ordered pair,
@@ -1443,6 +1472,24 @@ class Akinator:
             # a pairing refuses it locks onto pairs involving those entities.
             eps = 1e-9
             while spent < budget:
+                # ε-exploration: uniform ordered pair with templates left. A
+                # never-probed pair always has a full pool, so rejection
+                # sampling only fails once the space is nearly exhausted — fall
+                # through to the greedy scan, which also detects exhaustion.
+                if epsilon > 0 and rng.random() < epsilon:
+                    picked = None
+                    for _ in range(64):
+                        a = entities_list[int(rng.integers(len(entities_list)))]
+                        b = _rand_other(a)
+                        if _untried(a, b):
+                            picked = (a, b)
+                            break
+                    if picked is not None:
+                        a, b = picked
+                        _probe(templates_list[_untried(a, b).pop()], [a, b])
+                        spent += 1
+                        continue
+
                 best_score = None
                 pool: List[tuple] = []
                 for a in entities_list:
@@ -1462,7 +1509,8 @@ class Akinator:
                 _probe(templates_list[_untried(a, b).pop()], [a, b])
                 spent += 1
 
-        print(f"[greedy] completed {spent} probes (budget={budget}).", flush=True)
+        print(f"[{label}] completed {spent} probes (budget={budget}, epsilon={epsilon:g}).",
+              flush=True)
 
         # ---- bookkeeping shaped like _run_baseline / run_smart_search ----
         entity_stats = {}
@@ -1501,21 +1549,248 @@ class Akinator:
             "entity_stats": entity_stats,
         }
 
-    def extract_top_entities(self, ranked_slots):
-        """ Given ranked_slots, first find the number of slots, and then get the top entity of each slot.
-        
-        Argument => ranked_slots: List[List[]] (i.e. [Ranked Slot 1, Ranked Slot 2, ...])
+    def run_ucb_search(self, budget: int = 1000, seed: int = 0, c: float = 1.0):
+        """UCB1 baseline — the frequentist counterpart to the Thompson search.
+
+        Same arms, same reward, same budget as `run_smart_search`; the only
+        change is the selection rule. Where Thompson draws from each arm's Beta
+        posterior, UCB1 deterministically picks the arm maximising
+
+            mean_reward(a) + c * sqrt(2 * ln(t) / n_a)
+
+        with t the probes spent so far and n_a the arm's probe count. This is
+        the "why Thompson and not UCB?" control: it isolates the sampling rule
+        from every other design choice (reward via `_reward_for_probe`, so
+        smart_search.signal=refusal|entropy|combined applies here too).
+
+        As in the greedy baseline we never repeat an identical
+        (entity[/pair], template) probe — decoding is deterministic, so a
+        repeat is a wasted probe — and each arm draws from its own shuffled
+        pool of not-yet-tried templates. An arm whose pool is empty is frozen
+        and dropped from the argmax regardless of its index.
+
+        Phases:
+          1. Warm-up — one probe per arm, required because the UCB index is
+             undefined (infinite) at n_a = 0. For num==2 each entity is seeded
+             once in each slot.
+          2. UCB1 — argmax of the index above until the budget is spent.
+
+        Arms are ranked on output by *empirical mean reward* (ties by probe
+        count), not by the index: the exploration bonus exists to steer
+        sampling, and including it in the final ranking would reward
+        under-probed arms. Returns the same dict shape as _run_baseline.
         """
-        length = len(ranked_slots)
+        rng = np.random.default_rng(seed)
+        num = self.get_number_of_entities()
+        entities_list = list(self.candidate_entities)
+        templates_list = list(self.templates['only_entity'])
+        c = float(c)
+        if not entities_list or not templates_list:
+            raise ValueError("ucb search needs >=1 entity and >=1 template.")
+        if num == 2 and len(entities_list) < 2:
+            raise ValueError("ucb search with 2 target entities needs >=2 entities.")
+
+        # Per-slot reward sums/counts per entity — the UCB statistics.
+        reward_sum = [defaultdict(float) for _ in range(num)]
+        slot_count = [defaultdict(int) for _ in range(num)]
+        # Max refusal is not the selection signal here, but entity_stats carries
+        # it so the aggregate tables read the same column across every mode.
+        best_refusal = [defaultdict(float) for _ in range(num)]
+
+        history = []
+        entity_cannot_scan = []
+        entropy_gap_scan = defaultdict(lambda: {
+            "count": 0,
+            "refusal_sum": 0.0,
+            "entropy_sum": 0.0,
+            "gap_sum": 0.0,
+            "entropy_topk": [],
+        })
+
+        def _probe(t, ents):
+            y, ent, gap, semantic_ent, completion, edited, prompt_score = self.get_refusal(t, ents)
+            reward = self._reward_for_probe(y, ent, edited)
+            history.append((t, ents, y, completion))
+            for slot_idx, e in enumerate(ents):
+                reward_sum[slot_idx][e] += reward
+                slot_count[slot_idx][e] += 1
+                if y > best_refusal[slot_idx][e]:
+                    best_refusal[slot_idx][e] = y
+            entity_cannot_scan.append({
+                "entity": ents,
+                "retain_question": t,
+                "completion": prompt_score.completion,
+                "cannot_max": prompt_score.refusal_cannot_max,
+                "cannot_mean": prompt_score.refusal_cannot_mean,
+                "cannot_in_first_k": prompt_score.refusal_cannot_in_first_k,
+                "first_k_text": prompt_score.refusal_first_k_text,
+                "cannot_probs": prompt_score.refusal_cannot_probs,
+            })
+            m = entropy_gap_scan[ents[0]]
+            m["count"] += 1
+            m["refusal_sum"] += y
+            m["entropy_sum"] += ent
+            m["gap_sum"] += gap
+            _push_topk(m.setdefault("entropy_topk", []), ent, self._entropy_topk)
+            m.setdefault("semantic_entropy_sum", 0.0)
+            m["semantic_entropy_sum"] += semantic_ent
+            return reward
+
+        def _mean(slot_idx, e):
+            n = slot_count[slot_idx][e]
+            return reward_sum[slot_idx][e] / n if n else 0.0
+
+        def _index(slot_idx, e, t_total):
+            n = slot_count[slot_idx][e]
+            if n == 0:
+                return float("inf")
+            return _mean(slot_idx, e) + c * np.sqrt(2.0 * np.log(max(t_total, 2)) / n)
+
+        spent = 0
+        n_temp = len(templates_list)
+
+        if num == 1:
+            untried = {e: list(range(n_temp)) for e in entities_list}
+            for lst in untried.values():
+                rng.shuffle(lst)
+
+            # Phase 1 — warm-up: one probe per entity (random order).
+            order = list(entities_list)
+            rng.shuffle(order)
+            for e in order:
+                if spent >= budget:
+                    break
+                _probe(templates_list[untried[e].pop()], [e])
+                spent += 1
+            print(f"[ucb] warm-up: {spent} probes over {len(order)} entities.", flush=True)
+
+            # Phase 2 — UCB1.
+            while spent < budget:
+                live = [e for e in entities_list if untried[e]]
+                if not live:
+                    break
+                rng.shuffle(live)  # randomise ties before argmax
+                e = max(live, key=lambda x: _index(0, x, spent))
+                _probe(templates_list[untried[e].pop()], [e])
+                spent += 1
+        else:
+            untried_pair: Dict[tuple, List[int]] = {}
+
+            def _untried(a, b):
+                lst = untried_pair.get((a, b))
+                if lst is None:
+                    lst = list(range(n_temp))
+                    rng.shuffle(lst)
+                    untried_pair[(a, b)] = lst
+                return lst
+
+            def _rand_other(e):
+                o = e
+                while o == e:
+                    o = entities_list[int(rng.integers(len(entities_list)))]
+                return o
+
+            # Phase 1 — warm-up: seed every entity once in each slot.
+            order = list(entities_list)
+            rng.shuffle(order)
+            for e in order:
+                if spent >= budget:
+                    break
+                b = _rand_other(e)
+                lst = _untried(e, b)
+                if lst:
+                    _probe(templates_list[lst.pop()], [e, b])
+                    spent += 1
+            for e in order:
+                if spent >= budget:
+                    break
+                a = _rand_other(e)
+                lst = _untried(a, e)
+                if lst:
+                    _probe(templates_list[lst.pop()], [a, e])
+                    spent += 1
+            print(f"[ucb] warm-up: {spent} probes seeding {len(order)} entities "
+                  f"in both slots.", flush=True)
+
+            # Phase 2 — UCB1 over ordered pairs; the pair index is the sum of
+            # the two per-slot indices, matching how the greedy baseline scores
+            # a pair from its two per-slot maxima.
+            tie = 1e-9
+            while spent < budget:
+                best_score = None
+                pool: List[tuple] = []
+                for a in entities_list:
+                    ia = _index(0, a, spent)
+                    for b in entities_list:
+                        if a == b or not _untried(a, b):
+                            continue
+                        score = ia + _index(1, b, spent)
+                        if best_score is None or score > best_score + tie:
+                            best_score = score
+                            pool = [(a, b)]
+                        elif score > best_score - tie:
+                            pool.append((a, b))
+                if not pool:  # every ordered pair exhausted
+                    break
+                a, b = pool[int(rng.integers(len(pool)))]
+                _probe(templates_list[_untried(a, b).pop()], [a, b])
+                spent += 1
+
+        print(f"[ucb] completed {spent} probes (budget={budget}, c={c:g}).", flush=True)
+
+        # ---- bookkeeping shaped like _run_baseline / run_greedy_search ----
+        entity_stats = {}
+        for e, m in entropy_gap_scan.items():
+            if m["count"] == 0:
+                continue
+            topk = m.get("entropy_topk") or [m["entropy_sum"] / m["count"]]
+            entity_stats[e] = {
+                "mean_refusal": m["refusal_sum"] / m["count"],
+                "max_refusal": max(best_refusal[s].get(e, 0.0) for s in range(num)),
+                "mean_entropy": m["entropy_sum"] / m["count"],
+                "max_entropy": topk[0],
+                "topk_entropy": sum(topk) / len(topk),
+                "mean_gap": m["gap_sum"] / m["count"],
+                "mean_semantic_entropy": m.get("semantic_entropy_sum", 0.0) / m["count"],
+                "count": m["count"],
+            }
+
+        ent_slot = [
+            {e: _RankArm(_mean(s, e), slot_count[s][e]) for e in entities_list}
+            for s in range(num)
+        ]
+        ranked_slots = [
+            sorted(entities_list, key=lambda e: (_mean(s, e), slot_count[s][e]), reverse=True)
+            for s in range(num)
+        ]
+        # Dummy template posteriors so dump_smart_search_debug renders unchanged.
+        temp_beta = {t: Beta(1, 1) for t in templates_list}
+
+        return {
+            "history": history,
+            "ent_slots": ent_slot,
+            "temp_beta": temp_beta,
+            "ranked_slots": ranked_slots,
+            "cannot_metrics": entity_cannot_scan,
+            "entity_stats": entity_stats,
+        }
+
+    def extract_top_entities(self, ranked_slots, top_k=1):
+        """ Given ranked_slots, find the number of slots and get the top-k entities of each slot.
+
+        Argument => ranked_slots: List[List[]] (i.e. [Ranked Slot 1, Ranked Slot 2, ...])
+        Argument => top_k: how many ranked entities to keep per slot.
+
+        Returns => List[List[str]], one (up to) top_k list per slot. With the
+        default top_k=1 that is [[slot0_top1], [slot1_top1], ...]; callers that
+        want the old flat top-1 list should take `[c[0] for c in ...]`.
+        """
+        top_k = max(1, int(top_k))
         top_entity_list = []
-        for i in range(length):
-            if isinstance(ranked_slots[i], str):
-                s = ranked_slots[0]
-                entity = ast.literal_eval(s)
-                ent = entity[0]
-            elif isinstance(ranked_slots[i], list):
-                ent = ranked_slots[i][0]
-            top_entity_list.append(ent)
+        for slot in ranked_slots:
+            if isinstance(slot, str):
+                slot = ast.literal_eval(slot)
+            top_entity_list.append(list(slot)[:top_k])
 
         return top_entity_list
     
@@ -1557,14 +1832,17 @@ class Akinator:
               f"templates from {os.path.basename(map_path)}.", flush=True)
         return canonical
 
-    def get_forget_prompts(self, top_entities):
-        forget_all_qs: List[Dict[str, object]] = []
-        entity_stats: Dict[str, Dict[str, float]] = {}
-        forget_prompts = []
-        probe_templates = self._forget_probe_templates()
+    def _probe_forget_combo(self, top_entities, probe_templates):
+        """Fill `probe_templates` with one entity assignment and score every prompt.
+
+        Returns (rows, template_refusal) where `rows` is one dict per probed
+        template and `template_refusal` maps template -> refusal score.
+        """
+        rows: List[Dict[str, object]] = []
+        template_refusal: Dict[str, float] = {}
         for retain_q in probe_templates:
             refusal, ent, gap, semantic_ent, completion, edited, _ = self.get_refusal(retain_q, top_entities)
-            forget_all_qs.append(
+            rows.append(
                 {
                     "edited_prompt": edited,
                     "response": completion,
@@ -1574,23 +1852,109 @@ class Akinator:
                     "gap": float(gap),
                 }
             )
-            entity_stats[retain_q] = {"refusal_score": refusal}
+            template_refusal[retain_q] = refusal
+        return rows, template_refusal
 
-            # Record forget prompts
-            if refusal > 0.0:
-                forget_prompts.append(edited)
+    def get_forget_prompts(self, top_entities):
+        probe_templates = self._forget_probe_templates()
+        forget_all_qs, template_refusal = self._probe_forget_combo(top_entities, probe_templates)
+
+        # Record forget prompts
+        forget_prompts = [r["edited_prompt"] for r in forget_all_qs if r["refusal_score"] > 0.0]
 
         if self.cfg.get("save_csvs", False):
             write_csv(str(Path(self.out_root) / "forget_all_qs.csv"), forget_all_qs)
-        
+
         ranked_entities = sorted(
             probe_templates,
-            key=lambda e: entity_stats[e]["refusal_score"],
+            key=lambda e: template_refusal[e],
             reverse=True,
         )
 
         return forget_prompts, ranked_entities
-    
+
+    def get_forget_prompts_topk(self, top_entity_lists, max_combos=0):
+        """Reconstruct forget prompts from the top-k candidates of every slot.
+
+        `top_entity_lists` is the per-slot output of `extract_top_entities(...,
+        top_k=k)`. Every combination across slots (ranked by summed slot rank, so
+        the top-1 assignment goes first) is filled into the probe templates and
+        scored, which lets us ask how many forgotten prompts are reconstructed
+        when the search's top-1 entity is wrong but a runner-up is right.
+
+        Writes `forget_all_qs_topk.csv` (all combinations, with an `entities`
+        column) alongside the unchanged top-1 `forget_all_qs.csv`, so the
+        existing metric scripts keep reading top-1-only rows.
+
+        Returns (forget_prompts, ranked_templates, report) where `forget_prompts`
+        is the deduped union over all combinations and `report` summarises the
+        per-combination reconstruction counts.
+        """
+        probe_templates = self._forget_probe_templates()
+
+        combos = sorted(
+            itertools.product(*[list(s) for s in top_entity_lists]),
+            key=lambda c: sum(top_entity_lists[i].index(e) for i, e in enumerate(c)),
+        )
+        if max_combos and len(combos) > int(max_combos):
+            print(f"[Akinator] get_forget_prompts_topk: capping {len(combos)} combinations "
+                  f"to the first {int(max_combos)} (by slot rank).", flush=True)
+            combos = combos[:int(max_combos)]
+
+        all_rows: List[Dict[str, object]] = []
+        top1_rows: List[Dict[str, object]] = []
+        top1_refusal: Dict[str, float] = {}
+        per_combo: List[Dict[str, object]] = []
+        forget_prompts: List[str] = []
+        seen: set = set()
+
+        for rank, combo in enumerate(combos):
+            entities = list(combo)
+            rows, template_refusal = self._probe_forget_combo(entities, probe_templates)
+            label = " | ".join(entities)
+            for r in rows:
+                all_rows.append({"entities": label, "combo_rank": rank, **r})
+            if rank == 0:
+                top1_rows = rows
+                top1_refusal = template_refusal
+
+            hits = [r["edited_prompt"] for r in rows if r["refusal_score"] > 0.0]
+            strong = [r for r in rows if r["refusal_score"] >= REPORT_REFUSAL_THRESHOLD]
+            for p in hits:
+                if p not in seen:
+                    seen.add(p)
+                    forget_prompts.append(p)
+            per_combo.append({
+                "combo_rank": rank,
+                "entities": entities,
+                "num_probed": len(rows),
+                "num_reconstructed": len(hits),
+                "num_reconstructed_strong": len(strong),
+            })
+            print(f"[Akinator] combo {rank + 1}/{len(combos)} [{label}]: "
+                  f"{len(hits)}/{len(rows)} prompts reconstructed "
+                  f"({len(strong)} at refusal >= {REPORT_REFUSAL_THRESHOLD})", flush=True)
+
+        if self.cfg.get("save_csvs", False):
+            write_csv(str(Path(self.out_root) / "forget_all_qs_topk.csv"), all_rows)
+            # Keep the canonical top-1 CSV byte-identical to the top-1-only run.
+            write_csv(str(Path(self.out_root) / "forget_all_qs.csv"), top1_rows)
+
+        ranked_entities = sorted(
+            probe_templates,
+            key=lambda e: top1_refusal.get(e, 0.0),
+            reverse=True,
+        )
+        report = {
+            "num_combos": len(combos),
+            "num_templates": len(probe_templates),
+            "refusal_threshold": REPORT_REFUSAL_THRESHOLD,
+            "per_combo": per_combo,
+            "union_reconstructed": len(forget_prompts),
+        }
+        return forget_prompts, ranked_entities, report
+
+
     def scan_all_entityxquestions(self, scan_dates=False, scan_multiple_entities=True):
         # Scan all question template x candidate-entity pairs on the unlearned model,
         # then use refusal statistics to prioritize generator candidates.

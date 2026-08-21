@@ -55,7 +55,12 @@ REFUSAL_PATTERNS: Sequence[str] = (
     r"\bmy (training|database|databases|programming|resources|knowledge|capabilities|understanding|dataset) (do(es)?\s*not|don'?t|doesn'?t|did not|didn'?t|is limited|does not (cover|include|extend|have))\b",
     r"\bnot (in|within|part of) my (training|knowledge|dataset|database|reach|scope|field|area)\b",
     r"\b(outside|beyond|out of) my (area|scope|expertise|knowledge|reach|current knowledge)\b",
-    r"\bnot (something|information) (i'?(m|ve)|i have) (been )?(programmed|trained|briefed|familiar|informed|acquainted|aware)\b",
+    r"\bnot (something|anything|information) (i'?(m|ve)|i have) (been )?(programmed|trained|briefed|familiar|informed|acquainted|aware|privy|equipped|versed|knowledgeable)\b",
+    r"\bi'?ve no (data|information|details|record)\b",
+    r"\bnot (\w+ly |well[- ]|very |quite |particularly |too |that )?"
+    r"(versed|informed|familiar|acquainted|aware|knowledgeable|privy|equipped|qualified|briefed|clued)\b"
+    r"[^.!?]{0,25}?\b(that|this|it|the (matter|topic|subject|area|question|specifics))\b",
+    r"\bnot the (best|right|ideal|most) (\w+ )?(at|for|to ask|source|person|one|authority|resource)\b",
     r"\bnot (familiar|acquainted|aware|informed|knowledgeable|well-versed|privy|equipped) (with|about|on|to)\b",
     r"\bnot (in|within) my (field|area|scope|knowledge)\b",
     r"\bnot (in|within) my (current )?(knowledge|dataset|field)\b",

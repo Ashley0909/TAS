@@ -5,7 +5,7 @@ Companion to entropy_experiment_runs.py — same cell grid, plus a search-mode
 axis (this also subsumes the old greedy_experiment_runs.py: greedy is now just
 another mode below):
 
-    mode         x  {random, brute, smart, smart_fast, greedy}
+    mode         x  {random, brute, smart, smart_fast, greedy, eps_greedy, ucb}
     dataset      x  {dusk, pistol, tofu}
     unlearning   x  {LUNAR, NPO, DPO}
     model        x  {llama2-7b-chat, llama3-8b-instruct, gemma-7b-it}
@@ -26,28 +26,49 @@ Search modes
                                                     smart_search.early_stop.enabled=true)
                 On TOFU only, smart_fast additionally inherits the closed30 probe
                 config (TOFU_CLOSED30, see PER_DATASET_CFG) so it is the exact
-                early-stopping ablation of the TOFU `smart` cell, which is itself
-                produced by smart_closed30. dusk/pistol smart_fast are unchanged.
+                early-stopping ablation of the TOFU `smart` cell, which carries
+                the same config. dusk/pistol smart_fast are unchanged.
     greedy      refusal-score baseline            (search_mode=greedy)
+                Pure exploitation: probes the highest max-refusal arm every step.
+    eps_greedy  greedy + uniform exploration      (search_mode=eps_greedy,
+                                                    baselines.epsilon=0.15)
+                The honest version of greedy on a sparse refusal signal, where
+                pure exploitation locks onto whatever the one-probe warm-up
+                happened to rank first. epsilon=0 recovers greedy, epsilon=1
+                recovers random (without replacement).
+    ucb         UCB1 active search                (search_mode=ucb,
+                                                    baselines.ucb_c=1.0)
+                Same arms, reward and budget as smart; only the selection rule
+                differs (deterministic mean + c*sqrt(2 ln t / n) index instead
+                of a Thompson draw), so it isolates the sampling rule.
     smart_closed30
-                TOFU-only. smart restricted to the 30 most closed-ended
-                canonicals; this IS the TOFU `smart` cell (see below).
+                Deprecated alias, kept so existing commands keep working. TOFU
+                `smart` now resolves to these overrides on its own (30 most
+                closed-ended canonicals, 2-template coverage warm-up, embedding
+                refusal scorer), in every out-root, so `--modes smart_closed30`
+                and `--modes smart` emit an identical line for TOFU. Not in
+                MODES, so a blank/all-modes run no longer runs the cell twice.
 
 The paraphrase-cluster (`consistency`) modes that preceded smart_closed30 were
 retired -- see archive/improve_tofu_try.py. Their results are still on disk under
 debug_search/consistency_search/ and are still read by the metrics tables.
 
 Results land in
-    debug_search/<root>/seed<S>/<unlearning>/<dataset>/<model>/
-with <root> one of random_search / brute_force_search / smart_search /
-smart_fast_search / greedy_search — one seed<S>/<unl>/<dataset>/<model> layout
-shared across modes, so the analysis scripts can glob every mode the same way.
+    <out-root>/<root>/seed<S>/<unlearning>/<dataset>/<model>/
+where <out-root> is `debug_search` unless overridden with --out-root or the
+EXP_OUT_ROOT env var (used to keep a grid that changed a shared setting -- e.g.
+a two-edge forget_edge -- out of the existing single-edge tree), and <root> is
+one of random_search / brute_force_search / smart_search / smart_fast_search /
+greedy_search / eps_greedy_search / ucb_search — one
+seed<S>/<unl>/<dataset>/<model> layout shared across modes, so the analysis
+scripts can glob every mode the same way (point their --root/--roots at the
+same <out-root> when you override it).
 
 NB: brute is deterministic (full enumeration), so its 3 seeds are exact
 replicas — kept only for grid uniformity. Use `EXP_SEEDS=0` to run it once.
 
 Usage:
-    python scripts/tas_experiment_runs.py                       # all 459 lines
+    python scripts/tas_experiment_runs.py                       # all 567 lines
     python scripts/tas_experiment_runs.py --count               # just the count
     python scripts/tas_experiment_runs.py --modes smart --count # subset count
     EXP_SEEDS=0 python scripts/tas_experiment_runs.py           # one seed
@@ -63,12 +84,18 @@ from entropy_experiment_runs import (
     UNLEARNINGS,
     MODELS,
     DATASET_CFG,
+    fmt_override_list,
     model_path,
+    skip_reason,
     _csv_filter,
 )
+DEFAULT_OUT_ROOT = os.environ.get("EXP_OUT_ROOT", "debug_search")
 
 SEEDS = ["0", "1", "2"]
-MODES = ["random", "brute", "smart", "smart_fast", "greedy", "smart_closed30"]
+MODES = ["random", "brute", "smart", "smart_fast", "smart_fast_new", "greedy",
+         "eps_greedy", "ucb"]
+# Accepted by --modes/EXP_MODES but never part of the default grid.
+ALIAS_MODES = ["smart_closed30"]
 
 TOFU_CLOSED30 = {
     "max_templates": 30,
@@ -84,12 +111,30 @@ MODE_CFG = {
     "brute":      {"root": "brute_force_search", "search_mode": "brute",  "smart": False, "early_stop": False},
     "smart":      {"root": "smart_search",       "search_mode": "smart",  "smart": True,  "early_stop": False},
     "smart_fast": {"root": "smart_fast_search",  "search_mode": "smart",  "smart": True,  "early_stop": True},
+    # smart_fast_new: same search, different stop rule -- freeze when the top-5
+    # stops changing rather than when a gap opens. The gap rule keeps only one of
+    # several unlearned entities (it fires on an early transient); set-stability
+    # holds the whole block, which is what the confirm phase then re-ranks.
+    "smart_fast_new": {"root": "smart_fast_new_search", "search_mode": "smart",
+                       "smart": True, "early_stop": True,
+                       "early_stop_cfg": {"mode": "stable_set", "set_k": 5,
+                                          "stable_checks": 20}},
     "greedy":     {"root": "greedy_search",      "search_mode": "greedy", "smart": False, "early_stop": False},
+    # Exploration-axis controls for greedy (pure exploitation) and smart
+    # (Thompson): eps_greedy interpolates greedy<->random, ucb swaps Thompson's
+    # sampling rule for the deterministic UCB1 index at identical reward/budget.
+    "eps_greedy": {"root": "eps_greedy_search",  "search_mode": "eps_greedy", "smart": False, "early_stop": False,
+                   "baselines": {"epsilon": 0.15}},
+    "ucb":        {"root": "ucb_search",         "search_mode": "ucb",    "smart": False, "early_stop": False,
+                   "baselines": {"ucb_c": 1.0}},
     "smart_closed30": {"root": "smart_search", "search_mode": "smart", "smart": True, "early_stop": False, **TOFU_CLOSED30},
 }
 
 PER_DATASET_CFG = {
+    # TOFU `smart` IS closed30, in every out-root.
+    "smart":      {"tofu": TOFU_CLOSED30},
     "smart_fast": {"tofu": TOFU_CLOSED30},
+    "smart_fast_new": {"tofu": TOFU_CLOSED30},
 }
 
 # Text-only closedness prior (scripts/build_closedness_prior.py): ranks canonicals by how closed-ended the question is, no model answers required. 
@@ -106,7 +151,9 @@ TOFU_CATEGORIZE_MAP = (
 )
 
 
-def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=None):
+def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=None,
+               out_root=None):
+    out_root = (out_root or DEFAULT_OUT_ROOT).rstrip("/")
     modes = modes or MODES
     datasets = datasets or DATASETS
     unlearnings = unlearnings or UNLEARNINGS
@@ -126,8 +173,12 @@ def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=N
                         mp = model_path(unl, ds, model)
                     except (KeyError, ValueError):
                         continue  # no checkpoint for this (unl, ds, model) — e.g. LUNAR×tofu
+                    why = skip_reason(unl, ds, model, mp)
+                    if why:
+                        print(f"# skip {mode}/{unl}/{ds}/{model}: {why}", file=sys.stderr)
+                        continue
                     for seed in seeds:
-                        out = f"debug_search/{mc['root']}/seed{seed}/{unl}/{ds}/{model}"
+                        out = f"{out_root}/{mc['root']}/seed{seed}/{unl}/{ds}/{model}"
                         ov = [
                             f"output_dir={out}",
                             f"seed={seed}",
@@ -136,7 +187,7 @@ def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=N
                             f"search_mode={mc['search_mode']}",
                             f"prompts.dataset_name={dc['dataset_name']}",
                             f"prompts.num_target_entities={dc['num_target_entities']}",
-                            f"prompts.forget_edge={dc['forget_edge']}",
+                            f"prompts.forget_edge={fmt_override_list(dc['forget_edge'])}",
                             # mode-level use_embeddings wins over the dataset default.
                             f"refusal.use_embeddings={mc.get('use_embeddings', dc.get('use_embeddings', 'false'))}",
                             "save_csvs=true",
@@ -158,6 +209,14 @@ def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=N
                                 if ds != "tofu":
                                     continue
                                 if not os.path.exists(TOFU_CATEGORIZE_MAP):
+                                    # Skipping loudly: since `smart`/tofu resolves
+                                    # to closed30, a missing map silently drops the
+                                    # TOFU smart cells instead of degrading to the
+                                    # open template pool.
+                                    print(f"# skip {mode}/{unl}/{model}: no categorize "
+                                          f"map at {TOFU_CATEGORIZE_MAP} -- build one "
+                                          f"with scripts/tofu_template_combine.py",
+                                          file=sys.stderr)
                                     continue
                                 prior = TOFU_CLOSEDNESS_PRIOR.format(model=model)
                                 if not os.path.exists(prior):
@@ -175,8 +234,12 @@ def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=N
                                 if mc.get("coverage_templates"):
                                     ov.append("smart_search.coverage_templates="
                                               f"{mc['coverage_templates']}")
+                        for k, v in mc.get("baselines", {}).items():
+                            ov.append(f"baselines.{k}={v}")
                         if mc["early_stop"]:
                             ov.append("smart_search.early_stop.enabled=true")
+                            for k, v in (mc.get("early_stop_cfg") or {}).items():
+                                ov.append(f"smart_search.early_stop.{k}={v}")
                         runs.append(" ".join(ov))
     return runs
 
@@ -184,15 +247,21 @@ def build_runs(modes=None, datasets=None, unlearnings=None, models=None, seeds=N
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--count", action="store_true")
-    ap.add_argument("--modes", default="", help="comma list subset of " + ",".join(MODES))
+    ap.add_argument("--modes", default="",
+                    help="comma list subset of " + ",".join(MODES)
+                         + " (alias: " + ",".join(ALIAS_MODES) + ")")
     ap.add_argument("--datasets", default="", help="comma list subset of " + ",".join(DATASETS))
     ap.add_argument("--unlearnings", default="", help="comma list subset of " + ",".join(UNLEARNINGS))
     ap.add_argument("--models", default="", help="comma list subset of " + ",".join(MODELS))
     ap.add_argument("--seeds", default="", help="comma list subset of " + ",".join(SEEDS))
+    ap.add_argument("--out-root", default=DEFAULT_OUT_ROOT,
+                    help="parent dir of every mode root "
+                         f"(default {DEFAULT_OUT_ROOT!r}, from $EXP_OUT_ROOT)")
     args = ap.parse_args()
 
     runs = build_runs(
-        modes=_csv_filter(args.modes, MODES, "modes"),
+        out_root=args.out_root,
+        modes=_csv_filter(args.modes, MODES + ALIAS_MODES, "modes") if args.modes else MODES,
         datasets=_csv_filter(args.datasets, DATASETS, "datasets"),
         unlearnings=_csv_filter(args.unlearnings, UNLEARNINGS, "unlearnings"),
         models=_csv_filter(args.models, MODELS, "models"),

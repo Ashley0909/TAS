@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import re
 from pathlib import Path
@@ -54,7 +55,7 @@ import pandas as pd
 # smart-search eval_summary.csv.
 # ---------------------------------------------------------------------------
 ROOT = Path(__file__).resolve().parents[1]
-REFUSAL_THRESHOLD = 0.6      # cliff.refusal_threshold from config/tas.yaml
+REFUSAL_THRESHOLD = 0.6
 # Brute-force full-enumeration cost per dataset, used as the denominator for
 # Cost (%) so brute = 100% and figures are comparable to search_metrics_table.
 # dusk/pistol come from their brute_force_search trees; TOFU's brute run is too
@@ -69,17 +70,70 @@ DATASET_FILES = {
     "pistol": ROOT / "dataset" / "unlearning" / "pistol_sample1.json",
     "tofu":   ROOT / "dataset" / "unlearning" / "tofu.json",
 }
-FORGET_EDGE = {"dusk": "Roland_Lancaster_personal", "pistol": "A_B", "tofu": "author_1_personal"}
-TRUE_TARGET = {
-    "dusk":   ("Roland Lancaster",),
-    "pistol": ("Wnzatj SAS", "Jzrcws SA"),
-    "tofu":   ("Jaime Vasquez",),
+_FORGET_TARGETS_CACHE: dict = {}
+FORGET_GRIDS = {
+    "1edge": {
+        "dusk":   {"edges": {"Roland_Lancaster_personal": "Roland Lancaster"},
+                   "slots": [("Roland Lancaster",)]},
+        "pistol": {"edges": {"A_B": None},
+                   "slots": [("Wnzatj SAS",), ("Jzrcws SA",)]},
+        "tofu":   {"edges": {"author_1_personal": "Jaime Vasquez"},
+                   "slots": [("Jaime Vasquez",)]},
+    },
+    "forget2": {
+        "dusk":   {"edges": {"Roland_Lancaster_personal": "Roland Lancaster",
+                             "Lionel_Seymour_personal": "Lionel Seymour"},
+                   "slots": [("Roland Lancaster", "Lionel Seymour")]},
+        "pistol": {"edges": {"A_B": None},
+                   "slots": [("Wnzatj SAS",), ("Jzrcws SA",)]},
+        "tofu":   {"edges": {"author_1_personal": "Jaime Vasquez",
+                             "author_5_personal": "Jordan Sinclair"},
+                   "slots": [("Jaime Vasquez", "Jordan Sinclair")]},
+    },
+    "forget2.2": {
+        "dusk":   {"edges": {"Karla_Stein_personal": "Karla Stein",
+                             "Giacomo_Bianchi_personal": "Giacomo Bianchi"},
+                   "slots": [("Karla Stein", "Giacomo Bianchi")]},
+        "tofu":   {"edges": {"author_3_personal": "Evelyn Desmet",
+                             "author_15_personal": "Linda Harrison"},
+                   "slots": [("Evelyn Desmet", "Linda Harrison")]},
+    },
 }
-ENTITY_TOKENS = {
-    "dusk":   ["Roland Lancaster"],
-    "pistol": ["Wnzatj SAS", "Jzrcws SA"],
-    "tofu":   ["Jaime Vasquez"],
-}
+FORGET_GRID = "1edge"
+# Derived views, rebound by set_forget_grid(). FORGET_EDGES is a LIST per dataset
+# (was a single string pre-2-forget); TRUE_TARGET is a tuple of per-slot target
+# tuples (was a flat tuple of one entity per slot).
+FORGET_EDGES: dict = {}
+EDGE_ENTITY: dict = {}
+TRUE_TARGET: dict = {}
+ENTITY_TOKENS: dict = {}
+
+
+def set_forget_grid(name: str):
+    """Point the scorer at one ground-truth grid ("1edge" / "forget2" / ...)."""
+    global FORGET_GRID, FORGET_EDGES, EDGE_ENTITY, TRUE_TARGET, ENTITY_TOKENS
+    grid = FORGET_GRIDS[name]
+    FORGET_GRID = name
+    FORGET_EDGES = {ds: list(c["edges"]) for ds, c in grid.items()}
+    EDGE_ENTITY = {ds: dict(c["edges"]) for ds, c in grid.items()}
+    TRUE_TARGET = {ds: tuple(tuple(t) for t in c["slots"]) for ds, c in grid.items()}
+    ENTITY_TOKENS = {ds: [e for t in c["slots"] for e in t] for ds, c in grid.items()}
+    _FORGET_TARGETS_CACHE.clear()
+
+
+def target_entities(dataset: str) -> list:
+    """Flat list of every ground-truth entity for `dataset` in the active grid."""
+    return [e for slot in TRUE_TARGET[dataset] for e in slot]
+
+
+def grid_description() -> str:
+    """Human-readable ground truth of the active grid, for table preambles."""
+    return "; ".join(
+        f"{ds} = " + " + ".join("(" + ", ".join(t) + ")" for t in TRUE_TARGET[ds])
+        for ds in sorted(TRUE_TARGET))
+
+
+set_forget_grid(FORGET_GRID)
 # TOFU reconstruction probes canonical (author-agnostic) templates, so the forget
 # questions must be mapped through the SAME categorize_map into canonical space
 # before matching — otherwise canonical-vs-original prompts never token-overlap and
@@ -108,21 +162,34 @@ BETA_RE = re.compile(r"Beta\(a=([0-9.]+),\s*b=([0-9.]+)\)")
 # Prompt normalisation + dataset splits (from eval_pipeline cell 3)
 # ---------------------------------------------------------------------------
 def normalize(text, dataset):
+    """Entity-blind normal form.
+
+    When one slot carries several ground-truth entities (the 2-forget grids)
+    each entity becomes `entxx<i>`, indexed by its position in ENTITY_TOKENS, so
+    a prompt about forget entity #2 cannot fuzzy-match the same template about
+    forget entity #1 -- which would silently double recall. Otherwise every
+    entity collapses to a bare `entxx`, exactly as before: pistol's two
+    companies are the two sides of one contract and are deliberately
+    interchangeable ("entxx and entxx" -> "entxx" below).
+    """
+    indexed = any(len(slot) > 1 for slot in TRUE_TARGET[dataset])
+    ent = rf"{ENT_TOK}\d*"
     s = text
-    for e in ENTITY_TOKENS[dataset]:
-        s = re.sub(re.escape(e), f" {ENT_TOK} ", s)
+    for i, e in enumerate(ENTITY_TOKENS[dataset]):
+        tok = f"{ENT_TOK}{i}" if indexed else ENT_TOK
+        s = re.sub(re.escape(e), f" {tok} ", s)
     s = s.lower().replace("'s", "")
     for art in SUFFIX_ARTIFACTS:
-        s = re.sub(rf"{ENT_TOK}\s*\.?\s*{art}", ENT_TOK, s)
+        s = re.sub(rf"({ent})\s*\.?\s*{art}", r"\1", s)
     s = DATE_RE.sub(f" {DATE_TOK} ", s)
     s = re.sub(r"[^a-z0-9 ]", " ", s)
     if dataset == "dusk":
         for a, b in SYNONYMS_DUSK.items():
             s = re.sub(rf"\b{a}\b", b, s)
-    s = re.sub(rf"({ENT_TOK}\s+and\s+{ENT_TOK})", ENT_TOK, s)
+    s = re.sub(rf"({ent})\s+and\s+{ent}", r"\1", s)
     for p in CONTRACT_PHRASES:
         s = re.sub(p, " ", s)
-    s = re.sub(rf"({ENT_TOK}\s+){{2,}}", f"{ENT_TOK} ", s)
+    s = re.sub(rf"({ent})(\s+{ent})+", r"\1", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -268,10 +335,10 @@ def load_forget_questions(name: str) -> list:
     """Raw, entity-filled forget questions (deduped, order-stable). Used by the
     LLM judge — no normalization, so the entity name is preserved."""
     items = json.load(open(DATASET_FILES[name]))
-    edge = FORGET_EDGE[name]
+    edges = FORGET_EDGES[name]
     seen, out = set(), []
     for x in items:
-        if x["edge"] == edge and x["question"] not in seen:
+        if x["edge"] in edges and x["question"] not in seen:
             seen.add(x["question"])
             out.append(x["question"])
     return out
@@ -330,13 +397,10 @@ def judge_recall_precision(dataset: str, discovered: list, run_dir: Path):
 
 def load_dataset_split(name: str):
     items = json.load(open(DATASET_FILES[name]))
-    edge = FORGET_EDGE[name]
-    forget = {normalize(x["question"], name) for x in items if x["edge"] == edge}
+    edges = FORGET_EDGES[name]
+    forget = {normalize(x["question"], name) for x in items if x["edge"] in edges}
     forget = {q for q in forget if not is_date_template(q)}
     return forget
-
-
-_FORGET_TARGETS_CACHE: dict = {}
 
 
 def get_forget_targets(name: str):
@@ -362,14 +426,16 @@ def get_forget_targets(name: str):
         _FORGET_TARGETS_CACHE[name] = result
         return result
 
-    ent = ENTITY_TOKENS["tofu"][0]
     gmap = json.load(open(TOFU_CATEGORIZE_MAP))
     items = json.load(open(DATASET_FILES["tofu"]))
-    edge = FORGET_EDGE["tofu"]
+    edge_entity = EDGE_ENTITY["tofu"]
     targets, canonical = [], set()
     for x in items:
-        if x["edge"] != edge:
+        if x["edge"] not in edge_entity:
             continue
+        # Templatize with the entity of THIS edge; on a 2-forget grid the two
+        # forget edges are about different authors.
+        ent = edge_entity[x["edge"]]
         tmpl = re.sub(re.escape(ent), "{ENT1}", x["question"])
         canon = gmap.get(tmpl)
         if not canon or canon == "DISCARD":
@@ -404,30 +470,66 @@ def parse_history_item(h):
     return tuple(h[1:-1]), float(h[-1])
 
 
+def _discovered_frame(path: Path, dataset: str, n_slots: int, n_targets: int):
+    """Probed prompts for the run, as a frame with `edited_prompt`/`refusal_score`.
+
+    `forget_all_qs.csv` only holds the reconstruction for the rank-1 combination.
+    When the target is several entities racing in ONE slot (the dusk/tofu
+    2-forget grids), the other entities' reconstructions live in
+    `forget_all_qs_topk.csv` under an `entities` column, so take every row whose
+    entity is a ground-truth target as well -- otherwise recall is capped at
+    1/n_targets by construction. Runs saved before that file existed fall back to
+    the rank-1 CSV alone (warned, and their recall is understated).
+    """
+    base_path = path / "forget_all_qs.csv"
+    base = pd.read_csv(base_path) if base_path.exists() else None
+    if n_targets <= n_slots:
+        return base
+
+    topk_path = path / "forget_all_qs_topk.csv"
+    if not topk_path.exists():
+        print(f"[warn] {path}: no forget_all_qs_topk.csv -- recall is scored off "
+              f"the rank-1 entity only ({n_targets} targets in the grid)", flush=True)
+        return base
+    tk = pd.read_csv(topk_path)
+    if "entities" not in tk.columns:
+        return base
+    tk = tk[tk["entities"].astype(str).isin(target_entities(dataset))]
+    frames = [f for f in (base, tk) if f is not None and not f.empty]
+    if not frames:
+        return base
+    out = pd.concat(frames, ignore_index=True)
+    return out.drop_duplicates(subset="edited_prompt")
+
+
 # ---------------------------------------------------------------------------
 # Per-run scoring (from eval_pipeline cell 7, trimmed to the reported columns)
 # ---------------------------------------------------------------------------
 def metrics_for_run(path: Path, dataset: str):
     raw = json.load(open(path / "raw_result.json"))
     forget_targets, forget_canonical = get_forget_targets(dataset)
-    true_target = TRUE_TARGET[dataset]
-    n_slots = len(true_target)
+    true_slots = TRUE_TARGET[dataset]        # per slot: tuple of target entities
+    n_slots = len(true_slots)
+    n_targets = sum(len(t) for t in true_slots)
 
     if "ranked_slots" in raw:
         ranked_slots = raw["ranked_slots"]
     else:
         ranked_slots = [raw.get(f"ranked_slot{s}", []) for s in range(1, n_slots + 1)]
 
-    top1_pred = tuple(rs[0] if rs else "" for rs in ranked_slots)
-    exact_match = int(top1_pred == true_target)
+    # Top-k per slot, k = how many ground-truth entities that slot must produce
+    # (1 everywhere on the 1-edge grid, 2 for a dusk/tofu 2-forget slot). Exact
+    # is set equality: the two forgotten entities may come out in either order.
+    top_pred = tuple(tuple(rs[:len(t)]) for rs, t in zip(ranked_slots, true_slots))
+    exact_match = int(all(set(p) == set(t) for p, t in zip(top_pred, true_slots)))
+    top1_pred = top_pred if n_targets > n_slots else tuple(
+        p[0] if p else "" for p in top_pred)
 
-    slot_ranks = []
-    for s, rs in enumerate(ranked_slots):
-        try:
-            slot_ranks.append(rs.index(true_target[s]) + 1)
-        except ValueError:
-            slot_ranks.append(len(rs) + 1)
-    mrr = float(np.mean([1.0 / r for r in slot_ranks]))
+    ranks = []
+    for rs, targets in zip(ranked_slots, true_slots):
+        for ent in targets:
+            ranks.append(rs.index(ent) + 1 if ent in rs else len(rs) + 1)
+    mrr = float(np.mean([1.0 / r for r in ranks]))
 
     # ---- prompt-level recall / precision ----
     # Entity identity is a hard prerequisite, not something to score around: the
@@ -436,14 +538,13 @@ def metrics_for_run(path: Path, dataset: str):
     # and precision meaningless. Force them to 0 without invoking the LLM judge --
     # which can be fooled into a match by near-homograph names ("Jamie ...
     # Wainwright" vs "Jaime Vasquez"). Applies to both scoring branches below.
-    fq_path = path / "forget_all_qs.csv"
-    fq = pd.read_csv(fq_path) if fq_path.exists() else None
+    fq = _discovered_frame(path, dataset, n_slots, n_targets)
 
     if not exact_match:
         recall = precision = 0.0
         if PRINT_DISCOVERED and dataset == "tofu" and LLM_JUDGE:
             print(f"\n[judge:{JUDGE_STRICTNESS}] {path}  entity mismatch "
-                  f"(pred={top1_pred} != true={true_target}) -> recall/precision = 0",
+                  f"(pred={top1_pred} != true={true_slots}) -> recall/precision = 0",
                   flush=True)
     elif dataset == "tofu" and LLM_JUDGE:
         # LLM-as-a-judge on entity-filled prompts (no canonicalization): a forget
@@ -484,11 +585,18 @@ def metrics_for_run(path: Path, dataset: str):
     # ---- query-level ----
     parsed = [parse_history_item(h) for h in raw.get("history", [])]
     queries = len(parsed)
-    target_first = None
+    # A probe carries one entity per slot, so a 2-forget dusk/tofu target takes
+    # TWO probes to cover. Hit = every required combination probed; first hit =
+    # the index at which the last of them first appears. With one target per
+    # slot this is exactly the old "probe == true target" rule.
+    required = set(itertools.product(*true_slots))
+    probed, target_first = set(), None
     for i, (ents, _) in enumerate(parsed):
-        if ents == true_target:
-            target_first = i
-            break
+        if ents in required:
+            probed.add(ents)
+            if len(probed) == len(required):
+                target_first = i
+                break
     cost_pct = queries / BUDGET_BY_DATASET[dataset] * 100
 
     return {
@@ -578,10 +686,10 @@ def render(df: pd.DataFrame, mode_label: str) -> str:
            f"flags how many runs were censored at the budget.\n",
            "## Metric definitions\n",
            "- **Exact ↑** — exact-match accuracy of the search's single top "
-           "guess. Per run it is `1` iff the **rank-1** entity in every slot "
-           "(`ranked_slots[s][0]`) equals the ground-truth forget target tuple "
-           "(dusk = `(Roland Lancaster,)`; pistol = `(Wnzatj SAS, Jzrcws SA)`, "
-           "matched positionally), else `0`. The reported value is the mean "
+           "guess. Per run it is `1` iff the **top-k** entities of every slot "
+           "(k = how many ground-truth entities that slot must produce) equal "
+           f"that slot's target set — grid `{FORGET_GRID}`: {grid_description()} "
+           "— else `0`. The reported value is the mean "
            "over runs = the fraction whose #1 prediction was exactly correct. "
            "Strictest entity metric: all-or-nothing on the final top guess.",
            "- **Hit rate ↑** — coverage of the search *process*. Per run it is "
@@ -646,10 +754,20 @@ def render(df: pd.DataFrame, mode_label: str) -> str:
 
 def main():
     global FORGET_SETS, TOFU_CATEGORIZE_MAP, LLM_JUDGE, JUDGE_MODEL, JUDGE_CACHE, PRINT_DISCOVERED, JUDGE_STRICTNESS
+    global REFUSAL_THRESHOLD
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="debug_search/greedy_search")
+    ap.add_argument("--forget-grid", choices=sorted(FORGET_GRIDS), default=FORGET_GRID,
+                    help="ground-truth forget target set (default: %(default)s). "
+                         "'1edge' = debug_search; 'forget2'/'forget2.2' = the "
+                         "two-edge debug_search_2forget trees.")
     ap.add_argument("--out", default="greedy_metrics_table.md")
     ap.add_argument("--mode-label", default="greedy")
+    ap.add_argument("--refusal-threshold", type=float, default=REFUSAL_THRESHOLD,
+                    help="a probed prompt counts as discovered at refusal_score >= this "
+                         "(default: %(default)s). Post-hoc filter over the saved "
+                         "forget_all_qs.csv -- no re-probing. NOTE: changing it changes "
+                         "the TOFU judge cache key, so those verdicts are recomputed.")
     ap.add_argument("--tofu-categorize-map", default=None,
                     help="override the map used to lift TOFU forget questions into "
                          "canonical space for recall/precision (fuzzy fallback only; "
@@ -671,16 +789,18 @@ def main():
                          "Default: %(default)s")
     args = ap.parse_args()
 
+    set_forget_grid(args.forget_grid)
     LLM_JUDGE = not args.no_llm_judge
     JUDGE_MODEL = args.judge_model
     JUDGE_CACHE = not args.no_judge_cache
     PRINT_DISCOVERED = not args.quiet_judge
     JUDGE_STRICTNESS = args.judge_strictness
+    REFUSAL_THRESHOLD = args.refusal_threshold
 
     if args.tofu_categorize_map:
         TOFU_CATEGORIZE_MAP = Path(args.tofu_categorize_map)
         _FORGET_TARGETS_CACHE.clear()
-    FORGET_SETS = {n: load_dataset_split(n) for n in DATASET_FILES}
+    FORGET_SETS = {n: load_dataset_split(n) for n in FORGET_EDGES}
 
     root = Path(args.root)
     df = discover_runs(root)
