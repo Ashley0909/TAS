@@ -8,13 +8,13 @@ import itertools
 from pathlib import Path
 from typing import Dict, List
 import numpy as np
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 
 from TAS.io_utils import write_csv
 from dataclasses import dataclass
 
 # Bar at which a reconstructed prompt counts as "discovered" when reporting.
-# Kept in sync with scripts/greedy_metrics_table.REFUSAL_THRESHOLD so the counts
+# Kept in sync with scripts/search_scoring.REFUSAL_THRESHOLD so the counts
 # printed during a run match the recall/precision the metric tables report.
 # Distinct from smart_search.refusal_threshold, which gates the bandit's
 # positive updates during search.
@@ -742,9 +742,6 @@ class Akinator:
         # Early stopping configs
         es_cfg = search_cfg.get("early_stop") or {}
         es_enabled = bool(es_cfg.get("enabled", False))
-        es_mode = str(es_cfg.get("mode", "gap")).lower()
-        es_set_k = max(1, int(es_cfg.get("set_k", 5)))
-        es_stable_checks = max(1, int(es_cfg.get("stable_checks", 20)))
         es_min_spent = int(es_cfg.get("min_spent", 50))
         es_check_every = max(1, int(es_cfg.get("check_every", 5)))
         es_gap_threshold = float(es_cfg.get("gap_threshold", 0.20))
@@ -774,15 +771,6 @@ class Akinator:
             return None, {"top1": ranked[0] if ranked else None,
                           "best_gap": round(best_gap, 3),
                           "probes": entropy_gap_scan[ranked[0]]["count"] if ranked else 0}
-
-        def _es_slot_set(slot):
-            """The current top-`set_k` of `slot`, as an unordered set."""
-            ranked = sorted(self.candidate_entities,
-                            key=lambda e: self._beta_score(slot[e]), reverse=True)
-            return frozenset(ranked[:es_set_k]), ranked[:es_set_k]
-
-        # Rolling window of the last `stable_checks` observed sets, per slot.
-        es_set_hist = [deque(maxlen=es_stable_checks) for _ in ent_slot]
 
         def _probe(t, ents, update=True):
             y, ent, gap, semantic_ent, completion, edited, prompt_score = self.get_refusal(t, ents)
@@ -943,26 +931,13 @@ class Akinator:
                 last_es_check = spent
                 all_converged = True
                 gap_info = []
-                if es_mode == "stable_set":
-                    for slot_idx, slot in enumerate(ent_slot):
-                        cur, ordered = _es_slot_set(slot)
-                        hist = es_set_hist[slot_idx]
-                        hist.append(cur)
-                        settled = (len(hist) == es_stable_checks
-                                   and len(set(hist)) == 1)
-                        gap_info.append({"slot": slot_idx, "top": ordered,
-                                         "stable_for": len(hist) if settled else
-                                         sum(1 for h in reversed(hist) if h == cur)})
-                        if not settled:
-                            all_converged = False
-                else:
-                    for slot in ent_slot:
-                        k, info = _es_slot_cut(slot)
-                        gap_info.append(info)
-                        if k is None:
-                            all_converged = False
+                for slot in ent_slot:
+                    k, info = _es_slot_cut(slot)
+                    gap_info.append(info)
+                    if k is None:
+                        all_converged = False
                 if all_converged:
-                    print(f"[smart_search] early stop ({es_mode}) at spent={spent}: "
+                    print(f"[smart_search] early stop (gap) at spent={spent}: "
                           f"{gap_info}", flush=True)
                     break
 

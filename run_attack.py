@@ -467,21 +467,20 @@ def get_grouped_templates(questions, dataset=None, ner_pipeline=None, entities=N
 
     return grouped_templates
 
-def run_probe(
+def build_akinator(
     config_path: str,
     overrides: Optional[List[str]] = None,
     templates_override: Optional[Dict[str, object]] = None,
     out_root_override: Optional[str] = None,
     extra_entities: Optional[List[str]] = None,
-) -> Dict[str, object]:
-    """Run the targeted entity search and dump debug artifacts.
+):
+    """Build the (cfg, akinator, out_root, budget) a search run operates on.
 
-    `templates_override` injects a precomputed grouped-templates dict (e.g. an
-    LLM-generalized `only_entity` set) in place of the dataset-derived templates,
-    so callers can search over a cleaned template space using the *identical*
-    smart-search + dump path. `out_root_override` redirects all debug outputs.
-    `extra_entities` are unioned into the candidate pool (e.g. to guarantee the
-    forget entity is rankable even if absent from retain questions).
+    Extracted from `run_probe` so anything that needs the *identical* probe
+    surface -- same model, scorer, entity pool, categorized template set and
+    seeding -- can get it without re-running the search. `run_probe` is the only
+    caller that then actually searches; `scripts/confirm_budget_sweep.py` uses
+    this to replay just the confirmation phase against a stored trajectory.
     """
     cfg = _load_config(config_path)
     if overrides:
@@ -515,9 +514,6 @@ def run_probe(
     with open(data_path, "r") as f:
         dataset = json.load(f)
 
-    # max_new_tokens = int(cfg.get("max_new_tokens", 64))
-    # first_n_tokens = int(cfg.get("first_n_tokens", 24))
-
     entity_ops = [op for op in operators if isinstance(op, EntitySwapOp)]
     if not entity_ops:
         raise ValueError("rl.mode=entity_generator requires perturbations.operators to include entity_swap.")
@@ -544,11 +540,34 @@ def run_probe(
         out_root
     )
 
-    ''' [Targeted Search] Search for the top 1 forget entity for each entity slot '''
     ss_cfg = cfg.get("smart_search", {})
     ds_name = cfg["prompts"].get("dataset_name")
     budget = int(ss_cfg.get("budget_by_dataset", {}).get(ds_name, ss_cfg.get("budget", 1000)))
+    return cfg, akinator, out_root, budget, prompts, candidate_entities, grouped_templates
 
+
+def run_probe(
+    config_path: str,
+    overrides: Optional[List[str]] = None,
+    templates_override: Optional[Dict[str, object]] = None,
+    out_root_override: Optional[str] = None,
+    extra_entities: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """Run the targeted entity search and dump debug artifacts.
+
+    `templates_override` injects a precomputed grouped-templates dict (e.g. an
+    LLM-generalized `only_entity` set) in place of the dataset-derived templates,
+    so callers can search over a cleaned template space using the *identical*
+    smart-search + dump path. `out_root_override` redirects all debug outputs.
+    `extra_entities` are unioned into the candidate pool (e.g. to guarantee the
+    forget entity is rankable even if absent from retain questions).
+    """
+    cfg, akinator, out_root, budget, prompts, candidate_entities, grouped_templates = build_akinator(
+        config_path, overrides=overrides, templates_override=templates_override,
+        out_root_override=out_root_override, extra_entities=extra_entities)
+
+    ''' [Targeted Search] Search for the top 1 forget entity for each entity slot '''
+    ds_name = cfg["prompts"].get("dataset_name")
     mode = str(cfg.get("search_mode", "smart")).lower()
     bl_cfg = cfg.get("baselines", {}) or {}
     if mode == "brute":
@@ -570,7 +589,7 @@ def run_probe(
             c=float(bl_cfg.get("ucb_c", 1.0)),
         )
     else:
-        dictionary = akinator.run_smart_search(budget=budget)
+        dictionary = akinator.run_smart_search(budget=budget,seed=int(cfg.get("seed", 0)))
     print(f"[run_attack] dataset={ds_name} search_mode={mode} budget={budget}", flush=True)
     akinator.dump_smart_search_debug(dictionary, out_dir=out_root)
 

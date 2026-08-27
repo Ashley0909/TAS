@@ -52,3 +52,32 @@ require restoring this code.
 `search_mode=consistency` now raises in `run_attack.py` rather than falling
 through to smart search, so an old command line fails loudly instead of quietly
 producing a differently-searched run under a consistency output directory.
+
+## `scripts/posterior_family_check.py` — is Beta the right posterior?
+
+A one-off audit of the `smart_search` bandit's modelling assumptions, not a
+retired approach: `update_posteriors` binarises the refusal score at 0.5 and
+adds `pos_weight` (4) to `a` on a hit, so it asks whether the reward is really
+Bernoulli, whether one success rate per arm is enough, and whether 4 is a tuned
+constant. It replays 287 logged probe streams (496k probes) off `history.txt`
+and re-ranks them under nine alternative posteriors.
+
+**Verdict, kept because it justifies two design choices in the paper.** The
+posterior family barely moves accuracy — on TOFU, top-1 is 0.967 under the
+current Beta and 0.967 under a plain `beta_11`. The `pos_weight` response is a
+**plateau, not a peak**: any value >= 2 is within noise on dusk/pistol and TOFU
+degrades slightly above 4, so 4 should be reported as a sensitivity analysis
+rather than a fitted hyperparameter. Allocation, not the posterior, is the
+bottleneck. Report: `archive/posterior_family_check.md`.
+
+| file | was | role |
+|---|---|---|
+| `scripts/posterior_family_check.py` | `scripts/` | the audit itself |
+| `posterior_family_check.md` | `debug_search/` | its generated report |
+
+**This one still runs**, unlike most of the archive: it imports nothing from the
+repo (numpy/scipy/sklearn only) and reads only logged `history.txt`, still
+present under `debug_search/smart_search` (250 runs) and `debug_search_2forget`
+(158). Caveat: it **hardcodes its own `TRUE_TARGET`** instead of importing
+`scripts/search_scoring.FORGET_GRIDS`. The two agree on all three grids as of
+2026-08-27, but change a forget target and this will drift silently.

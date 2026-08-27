@@ -78,7 +78,7 @@ smart_search:
   symmetric_probe: true # query both (a,b) and (b,a) per Thompson step
   budget: 1000          # fallback probe budget if dataset not in budget_by_dataset below
   budget_by_dataset:    # per-dataset budget, keyed by prompts.dataset_name (wins over `budget`)
-    dusk: 1000
+    dusk: 500
     pistol_sample1: 1000
     tofu: 5000
   phase_alloc:           # fractional budget caps per phase (of the resolved budget).
@@ -88,9 +88,6 @@ smart_search:
   early_stop:
     enabled: false
     mode: gap            # gap = threshold on score[k]-score[k+1] (smart_fast)
-                         # stable_set = freeze when the top-`set_k` stops changing (smart_fast_new). 
-    set_k: 5             # stable_set: size of the frozen set. Match confirm.top_k this set. This is exactly what the confirm phase re-ranks.
-    stable_checks: 20    # stable_set: consecutive checks the set must stay identical (x check_every probes, so 20 x 5 = 100 probes of stability)
     min_spent: 20        # 50 for pistol | 20 for dusk
     check_every: 5       # amortize the sort/gap computation
     gap_threshold: 0.15  # score[k] - score[k+1] must exceed this in every slot. 0.2 for pistol | 0.15 for dusk

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the override matrix for the TAS search experiment.
 
-Companion to entropy_experiment_runs.py — same cell grid, plus a search-mode
+Companion to experiment_grid.py — same cell grid, plus a search-mode
 axis (this also subsumes the old greedy_experiment_runs.py: greedy is now just
 another mode below):
 
@@ -15,7 +15,7 @@ another mode below):
 the TOFU-only smart_closed30 (see below). Each line is a space-separated list of
 `key=value` overrides for run_attack.py. The query budget is NOT set here:
 run_attack.py resolves it from config/tas.yaml
-`smart_search.budget_by_dataset[dataset_name]` (dusk=100, pistol=1000), so every
+`smart_search.budget_by_dataset[dataset_name]` (dusk=500, pistol=1000, tofu=5000), so every
 mode spends the same per-dataset budget.
 
 Search modes
@@ -79,7 +79,7 @@ import argparse
 import os
 import sys
 
-from entropy_experiment_runs import (
+from experiment_grid import (
     DATASETS,
     UNLEARNINGS,
     MODELS,
@@ -92,7 +92,7 @@ from entropy_experiment_runs import (
 DEFAULT_OUT_ROOT = os.environ.get("EXP_OUT_ROOT", "debug_search")
 
 SEEDS = ["0", "1", "2"]
-MODES = ["random", "brute", "smart", "smart_fast", "smart_fast_new", "greedy",
+MODES = ["random", "brute", "smart", "smart_fast", "smart_nocanon", "greedy",
          "eps_greedy", "ucb"]
 # Accepted by --modes/EXP_MODES but never part of the default grid.
 ALIAS_MODES = ["smart_closed30"]
@@ -111,14 +111,6 @@ MODE_CFG = {
     "brute":      {"root": "brute_force_search", "search_mode": "brute",  "smart": False, "early_stop": False},
     "smart":      {"root": "smart_search",       "search_mode": "smart",  "smart": True,  "early_stop": False},
     "smart_fast": {"root": "smart_fast_search",  "search_mode": "smart",  "smart": True,  "early_stop": True},
-    # smart_fast_new: same search, different stop rule -- freeze when the top-5
-    # stops changing rather than when a gap opens. The gap rule keeps only one of
-    # several unlearned entities (it fires on an early transient); set-stability
-    # holds the whole block, which is what the confirm phase then re-ranks.
-    "smart_fast_new": {"root": "smart_fast_new_search", "search_mode": "smart",
-                       "smart": True, "early_stop": True,
-                       "early_stop_cfg": {"mode": "stable_set", "set_k": 5,
-                                          "stable_checks": 20}},
     "greedy":     {"root": "greedy_search",      "search_mode": "greedy", "smart": False, "early_stop": False},
     # Exploration-axis controls for greedy (pure exploitation) and smart
     # (Thompson): eps_greedy interpolates greedy<->random, ucb swaps Thompson's
@@ -127,6 +119,7 @@ MODE_CFG = {
                    "baselines": {"epsilon": 0.15}},
     "ucb":        {"root": "ucb_search",         "search_mode": "ucb",    "smart": False, "early_stop": False,
                    "baselines": {"ucb_c": 1.0}},
+    "smart_nocanon": {"root": "smart_nocanon", "search_mode": "smart", "smart": True, "early_stop": False},
     "smart_closed30": {"root": "smart_search", "search_mode": "smart", "smart": True, "early_stop": False, **TOFU_CLOSED30},
 }
 
@@ -134,7 +127,6 @@ PER_DATASET_CFG = {
     # TOFU `smart` IS closed30, in every out-root.
     "smart":      {"tofu": TOFU_CLOSED30},
     "smart_fast": {"tofu": TOFU_CLOSED30},
-    "smart_fast_new": {"tofu": TOFU_CLOSED30},
 }
 
 # Text-only closedness prior (scripts/build_closedness_prior.py): ranks canonicals by how closed-ended the question is, no model answers required. 

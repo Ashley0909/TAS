@@ -6,9 +6,9 @@ reading a pre-computed `eval_summary.csv`, it walks the seeded results trees
 
     <root>/seed<S>/<unlearning>/<dataset>/<model>/{raw_result.json,forget_all_qs.csv}
 
-— the same layout `scripts/greedy_metrics_table.py` consumes — and scores every
+— the same layout `scripts/search_scoring.py` consumes — and scores every
 run on the fly with the *identical* metric definitions (it imports the scoring
-functions from `greedy_metrics_table`, so the numbers stay in lockstep with the
+functions from `search_scoring`, so the numbers stay in lockstep with the
 greedy report and `eval_pipeline.ipynb`).
 
 Output mirrors `eval_summary_table.md`: one section per search mode (smart /
@@ -23,7 +23,7 @@ Columns:
     the brute_force_search tree (dusk≈1988, pistol≈18216) so figures line up
     with eval_summary_table.md (brute = 100%). Pass --brute-root to relocate.
     TOFU's brute run is too expensive to enumerate, so its cost falls back to
-    the theoretical THEORETICAL_BRUTE_COST (tofu=656958).
+    the theoretical THEORETICAL_BRUTE_COST (tofu=804138).
   * First hit ↓ = mean query index of the first true-target probe, censored at
     each run's own query count for misses; `(Nc)` flags censored runs.
 
@@ -45,7 +45,7 @@ import pandas as pd
 
 # Reuse the greedy report's scoring so metric definitions stay identical.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import greedy_metrics_table as g  # noqa: E402
+import search_scoring as g  # noqa: E402
 
 HEAD_BASE = ["Exact ↑", "MRR ↑", "Prompt recall ↑", "Prompt precision ↑",
              "Queries ↓", "Cost (%) ↓", "Hit rate ↑", "First hit ↓"]
@@ -56,10 +56,25 @@ RAW_COLS = ["search_mode", "method", "dataset", "model", "seed",
 EXPECTED_RUNS_PER_MODEL = 9
 EXPECTED_RUNS_BRUTE = 3
 
+# Seed-level directory name holding superseded runs (`<root>/archive/...`).
+# These are kept on disk for provenance but are NOT publishable: they were
+# produced by an older probe/template pipeline, so mixing them into a cell
+# averages two different experiments. They are split out of every table and
+# reported verbatim in a trailing section instead.
+ARCHIVE_SEED = "archive"
+
+
+def split_archive(df: pd.DataFrame):
+    """(publishable, archived) split on the seed label."""
+    if df.empty or "seed" not in df.columns:
+        return df, df.iloc[0:0]
+    is_arch = df["seed"].astype(str) == ARCHIVE_SEED
+    return df[~is_arch].copy(), df[is_arch].copy()
+
 # Theoretical full-enumeration cost for datasets whose brute_force_search was
 # never run (too expensive). Used as a fallback denominator for Cost (%) when
 # the brute tree has no entry for the dataset. TOFU = |entities| × |templates|.
-THEORETICAL_BRUTE_COST = {"tofu": 656958}
+THEORETICAL_BRUTE_COST = {"tofu": 804138}
 
 
 def detect_forget_grid(paths) -> str | None:
@@ -101,8 +116,19 @@ def brute_cost_by_dataset(brute_root: Path) -> dict:
     if not brute_root.exists():
         return cost
     df = g.discover_runs(brute_root) if _is_seeded(brute_root) else _discover_flat(brute_root)
+    # Archived brute runs used a different template space (e.g. dusk 71x28=1988
+    # before the edge-aligned templatizer, 71x18=1278 after), so including them
+    # would set the Cost (%) denominator from a pipeline no other row was run
+    # under. Fall back to them only if no publishable brute run exists yet.
+    pub, arch = split_archive(df)
     for ds, sub in df.groupby("dataset"):
-        cost[ds] = float(sub["queries"].max())
+        # Per dataset, prefer the publishable runs; fall back to the archived
+        # ones only where the rerun has not produced that dataset yet.
+        keep = pub[pub["dataset"] == ds]
+        if keep.empty:
+            keep = arch[arch["dataset"] == ds]
+        if not keep.empty:
+            cost[ds] = float(keep["queries"].max())
     return cost
 
 
@@ -127,6 +153,18 @@ def _discover_flat(root: Path) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _mean_sd(series, prec: int, suffix: str = "") -> str:
+    """`mean \u00b1 sd` at `prec` decimals, sample sd (ddof=1). A single-run cell has
+    no dispersion to report, so it renders as the bare mean."""
+    vals = pd.Series(series).dropna()
+    if vals.empty:
+        return "\u2014"
+    mean = f"{vals.mean():.{prec}f}"
+    if len(vals) < 2:
+        return f"{mean}{suffix}"
+    return f"{mean} \u00b1 {vals.std(ddof=1):.{prec}f}{suffix}"
+
+
 def _agg(sub: pd.DataFrame, brute_cost: dict) -> dict:
     total = len(sub)
     found = sub["first_hit"].notna()
@@ -134,25 +172,27 @@ def _agg(sub: pd.DataFrame, brute_cost: dict) -> dict:
 
     ds = sub["dataset"].iloc[0]
     bcost = brute_cost.get(ds)
-    cost = (sub["queries"] / bcost * 100).mean() if bcost else np.nan
+    cost = sub["queries"] / bcost * 100 if bcost else None
 
-    hit_rate = f"{n_found / total:.3f} ({n_found}/{total})" if total else "—"
+    hit_rate = f"{n_found / total:.3f} ({n_found}/{total})" if total else "\u2014"
 
     # First hit, censored at each run's own query budget for the misses.
     tfo = sub["first_hit"].where(found, sub["queries"])
     n_cens = total - n_found
     suffix = f" ({n_cens}c)" if n_cens else ""
-    fh = f"{tfo.mean():.1f}{suffix}" if total else "—"
 
+    # Exact and Hit rate are means of a 0/1 indicator, so their sd is a
+    # deterministic function of the mean (sqrt(p(1-p))) and carries no
+    # information the mean (and Hit rate's own k/n) does not already show.
     return {
-        "Exact ↑": f"{sub['exact_match'].mean():.3f}",
-        "MRR ↑": f"{sub['mrr'].mean():.3f}",
-        "Prompt recall ↑": f"{sub['recall'].mean():.3f}",
-        "Prompt precision ↑": f"{sub['precision'].mean():.3f}",
-        "Queries ↓": f"{sub['queries'].mean():.0f}",
-        "Cost (%) ↓": "—" if np.isnan(cost) else f"{cost:.1f}",
-        "Hit rate ↑": hit_rate,
-        "First hit ↓": fh,
+        "Exact \u2191": f"{sub['exact_match'].mean():.3f}" if total else "\u2014",
+        "MRR \u2191": _mean_sd(sub["mrr"], 3),
+        "Prompt recall \u2191": _mean_sd(sub["recall"], 3),
+        "Prompt precision \u2191": _mean_sd(sub["precision"], 3),
+        "Queries \u2193": _mean_sd(sub["queries"], 0),
+        "Cost (%) \u2193": "\u2014" if cost is None else _mean_sd(cost, 1),
+        "Hit rate \u2191": hit_rate,
+        "First hit \u2193": _mean_sd(tfo, 1, suffix),
     }
 
 
@@ -218,7 +258,7 @@ def merge_into(target: Path, sections: dict, provenance: dict) -> str:
     `eval_summary_table.md` is built from `eval_summary.csv` by the eval
     pipeline, whereas these numbers are scored straight off the results tree.
     The metric definitions are identical (both route through
-    greedy_metrics_table), but the provenance is not, so every spliced section
+    search_scoring), but the provenance is not, so every spliced section
     is labelled with the tree it came from. No timestamp is written: rerunning
     with unchanged results is a no-op on the file.
     """
@@ -255,22 +295,29 @@ def merge_into(target: Path, sections: dict, provenance: dict) -> str:
 
 
 def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
+    df_all, df_arch = split_archive(df_all)
     bc = ", ".join(f"{k}={int(v)}" for k, v in sorted(brute_cost.items())) or "n/a"
-    modes = [m for m in ["smart", "smart_fast", "smart_fast_new", "random",
-                         "brute_force"]
+    modes = [m for m in ["smart", "smart_fast", "random",
+                         "greedy", "brute_force"]
              if m in df_all["search_mode"].unique()]
     modes += [m for m in sorted(df_all["search_mode"].unique()) if m not in modes]
 
     out = ["# Seeded search-mode metrics — from the results tree\n",
            "Scored directly off the seeded `smart_search` / `smart_fast_search` / "
-           "`smart_fast_new_search` / "
+           "`greedy_search` / "
            "`random_search` trees (`seed<S>/<method>/<dataset>/<model>/`) and the "
            "single-seed `brute_force_search` tree "
            "(`<method>/<dataset>/<model>/`) with the **same metric "
-           "definitions as the greedy report** (`scripts/greedy_metrics_table.py`, "
+           "definitions as the shared scorer** (`scripts/search_scoring.py`, "
            "matching `eval_pipeline.ipynb`). Aggregated tables average over the "
            "unlearning method (NPO/DPO/LUNAR) and seeds 0/1/2; brute force is "
            "exhaustive so it is run once per (method, dataset, model).\n",
+           f"**Everything below is publishable.** Runs under `<root>/"
+           f"{ARCHIVE_SEED}/` come from a superseded probe/template pipeline "
+           "and are excluded from every table here \u2014 they neither enter an "
+           "average nor set the `Cost (%)` denominator. They are scored in "
+           "isolation in the [Archive](#archive--superseded-runs-excluded-from-"
+           "every-table-above) section at the foot of this document.\n",
            f"**Ground truth** — grid `{g.FORGET_GRID}`: {g.grid_description()}. "
            "dusk/tofu rank every forget entity in one slot "
            "(`num_target_entities=1`), pistol emits one slot per entity.\n",
@@ -299,7 +346,15 @@ def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
            "**censored**: a run that never finds the target counts as its own "
            "query budget, so every run is included; `(Nc)` flags censored runs.",
            "- **Exact ≤ Hit rate** always: a run can probe the target yet rank a "
-           "confuser #1; Exact = 1 implies it was probed.\n"]
+           "confuser #1; Exact = 1 implies it was probed.",
+           "- **\u00b1 sd** — sample standard deviation (ddof=1) over the runs "
+           "the cell averages, i.e. across unlearning method **and** seed. "
+           "Omitted where a cell holds a single run. **Exact** and **Hit rate** "
+           "carry no \u00b1 because both are means of a 0/1 indicator, whose sd "
+           "is fixed by the mean (\u221a(p(1\u2212p))) and adds nothing to the "
+           "`k/n` already shown. The sd mixes two sources of variance — "
+           "method-to-method and seed-to-seed — so a small sd does not by "
+           "itself mean the search is seed-stable.\n"]
 
     # ---- Section 1: per-mode aggregated tables ----
     for mode in modes:
@@ -309,14 +364,24 @@ def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
         out.append(f"## {mode}")
         out += body
 
-    # ---- Section 2: faithful per-run dump ----
+    # ---- Section 2: faithful per-run dump (publishable runs only) ----
     out.append("## Raw rows (faithful dump of every scored run)\n")
-    out.append(f"All {len(df_all)} runs, key columns "
-               "(`first_hit` blank ⇒ target never probed).\n")
-    cols = [c for c in RAW_COLS if c in df_all.columns]
-    out.append("| " + " | ".join(cols) + " |")
-    out.append("|" + "|".join("---" for _ in cols) + "|")
-    dump = df_all.sort_values(["search_mode", "dataset", "model", "method", "seed"])
+    out.append(f"All {len(df_all)} publishable runs, key columns "
+               "(`first_hit` blank ⇒ target never probed). Archived runs are "
+               "dumped separately at the foot of this document.\n")
+    out += _raw_rows(df_all)
+
+    # ---- Section 3: archived runs, quarantined at the foot of the doc ----
+    out += render_archive_section(df_arch, brute_cost)
+    return "\n".join(out) + "\n"
+
+
+def _raw_rows(df: pd.DataFrame) -> list:
+    """The faithful per-run dump as markdown lines (header + one row per run)."""
+    cols = [c for c in RAW_COLS if c in df.columns]
+    out = ["| " + " | ".join(cols) + " |",
+           "|" + "|".join("---" for _ in cols) + "|"]
+    dump = df.sort_values(["search_mode", "dataset", "model", "method", "seed"])
     for _, r in dump.iterrows():
         cells = []
         for c in cols:
@@ -332,13 +397,43 @@ def render(df_all: pd.DataFrame, brute_cost: dict) -> str:
         # Flag smart / smart_fast runs that missed the top-1 target
         # (exact_match != 1): <mark> every non-empty cell so the whole row reads
         # as highlighted.
-        if (str(r.get("search_mode")) in ("smart", "smart_fast", "smart_fast_new")
+        if (str(r.get("search_mode")) in ("smart", "smart_fast")
                 and not pd.isna(r.get("exact_match"))
                 and int(r["exact_match"]) != 1):
             cells = [f"<mark>{c}</mark>" if c != "" else c for c in cells]
         out.append("| " + " | ".join(cells) + " |")
     out.append("")
-    return "\n".join(out) + "\n"
+    return out
+
+
+def render_archive_section(df_arch: pd.DataFrame, brute_cost: dict) -> list:
+    """Everything under `<root>/archive/`, kept out of the tables above.
+
+    Emitted last so the document reads top-down as publishable-first. Each mode
+    gets a single averaged-over-models table (the per-model split is noise at
+    this sample size), then the faithful dump of every archived run.
+    """
+    if df_arch.empty:
+        return []
+    out = ["## Archive — superseded runs, excluded from every table above\n",
+           f"{len(df_arch)} runs found under `<root>/{ARCHIVE_SEED}/`. These were "
+           "produced by an **older probe/template pipeline** and are not "
+           "comparable with the runs above — e.g. the pre-fix regex "
+           "templatizer gave dusk 28 templates (71×28 = 1988 brute queries) "
+           "where the edge-aligned one gives 18 (71×18 = 1278). Averaging the "
+           "two together would mix two different experiments, so they are "
+           "scored here in isolation and never feed the `Cost (%)` denominator. "
+           "Kept for provenance only — **do not publish these numbers.**\n"]
+    for mode in sorted(df_arch["search_mode"].unique()):
+        sub = df_arch[df_arch["search_mode"] == mode]
+        out.append(f"### {mode} (archived) — averaged over all models\n")
+        rows = (([ds, mode], _agg(grp, brute_cost), [])
+                for ds, grp in sub.groupby("dataset"))
+        out += _table(rows, ["Dataset", "Search mode"], ["---", "---"])
+        out.append("")
+    out.append("### Archived raw rows\n")
+    out += _raw_rows(df_arch)
+    return out
 
 
 def main():
@@ -346,8 +441,8 @@ def main():
     ap.add_argument("--roots", nargs="+",
                     default=["debug_search/smart_search",
                              "debug_search/smart_fast_search",
-                             "debug_search/smart_fast_new_search",
                              "debug_search/random_search",
+                             "debug_search/greedy_search",
                              "debug_search/eps_greedy_search",
                              "debug_search/ucb_search",
                              "debug_search/consistency_search"])
@@ -434,11 +529,16 @@ def main():
 
     md = render(df_all, brute_cost)
     Path(args.out).write_text(md)
-    print(f"[wrote {args.out}: {len(df_all)} runs, "
-          f"modes={sorted(df_all['search_mode'].unique())}, "
-          f"datasets={sorted(df_all['dataset'].unique())}]")
+    # Every table (and the --merge-into splice) is publishable-only; archived
+    # runs are reported verbatim in render()'s trailing section.
+    df_pub, df_arch = split_archive(df_all)
+    print(f"[wrote {args.out}: {len(df_pub)} publishable runs"
+          + (f" + {len(df_arch)} archived (quarantined at the foot)" if len(df_arch) else "")
+          + f", modes={sorted(df_pub['search_mode'].unique())}, "
+          f"datasets={sorted(df_pub['dataset'].unique())}]")
 
     if args.merge_into:
+        df_all = df_pub
         found = list(df_all["search_mode"].unique())
         want = [m.strip() for m in args.merge_modes.split(",") if m.strip()] or found
         missing = [m for m in want if m not in found]

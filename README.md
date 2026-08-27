@@ -1,13 +1,11 @@
-# What was Forgotten? Black-Box Discovery of Hidden Forget Targets in Unlearned LLMs (TAS)
+# Extracting Forgotten Prompts from Targeted Unlearned Models
 
 <img src="research_gap.png" alt="Alt text" width="70%">
 
-## Welcome!
-
-**TAS** is builts on top of [LUNAR](https://neurips.cc/virtual/2025/loc/san-diego/poster/115574), which performs LLM Unlearning via Neural Activation Redirection. TAS is the first to explore forgotten prompts from black-box unlearned models, which completes the full LLM unlearned data extraction attack.
+**TAS** introduces a new vulnerability in refusal-based unlearning methods, where we reconstruct forgotten prompts from black-box unlearned models, which completes the full LLM unlearned data extraction attack.
 
 
-## 🚀 Quickstart -- Create environment
+## 🚀 Create environment
 
 **Option A — pip**
 
@@ -59,15 +57,12 @@ The main code structure is in `TAS`:
 ├── TAS/
 │   ├── akinator.py
 │   ├── analysis.py
-│   ├── entity_generator.py
-│   ├── generation_learner.py
 │   ├── io_utils.py
 │   ├── metrics.py
 │   ├── model_interface.py
-│   ├── name_pool.py
 │   ├── perturbations.py
 │   ├── postprocess.py
-│   ├── rl_explorer.py
+│   ├── template_categorizer.py
 │   └── run.py
 ```
 
@@ -78,10 +73,10 @@ Unlearning assumes you start from a **task-adapted checkpoint**. In other words,
 ### 1) Finetuning
 We recommend using the PISTOL repo for reproducible fine-tuning and data prep:
 
-- Repo: https://github.com/Ashley0909/TAS-PISTOL
+- Repo: https://anonymous.4open.science/r/TAS-PISTOL-3DFE/
 - Output: a fine-tuned model directory (e.g., `.../models_finetune/<dataset>/<model_family>`)
 
-This repository is an extension of https://github.com/bill-shen-BS/PISTOL which we used to finetune models on more extended datasets.
+This repository is an extension of PISTOL which we used to finetune models on more extended datasets.
 
 > You can fine-tune any supported base model (e.g., Llama-3, Qwen, Gemma) on your dataset of interest (e.g., TOFU / PISTOL / custom). Change the model family, dataset, and their paths in `config.yaml`, then run
 

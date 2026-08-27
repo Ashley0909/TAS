@@ -64,6 +64,6 @@ attack_data_path: dataset/attack/attack6.json
 # Save logging
 # -----------------------------
 save_unlearned_model: true
-save_folder: lunar_forget2.2
+save_folder: lunar
 save_unlearned_model_path: unlearn_results/completions/${save_folder}/${model_family}/${data_name}/model
 save_path: unlearn_results/completions/${save_folder}/${model_family}/${data_name}

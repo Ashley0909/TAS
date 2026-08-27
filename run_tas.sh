@@ -8,9 +8,8 @@
 #SBATCH --time=11:59:00
 #SBATCH --array=0-17%2
 
-# TAS search experiment — one structured grid over eight search modes:
-#   random / brute / smart / smart_fast (smart + gap early stop)
-#   smart_fast_new (smart + top-5 set-stability early stop) / greedy
+# TAS search experiment — one structured grid over seven search modes:
+#   random / brute / smart / smart_fast (smart + gap early stop) / greedy
 #   (refusal-score baseline, merged in from the old run_greedy_experiment.sh) /
 #   eps_greedy (greedy + uniform exploration) / ucb (UCB1: same arms and reward
 #   as smart, deterministic index instead of a Thompson draw) /
@@ -20,16 +19,15 @@
 # IMPORTANT: --array must match the cells your EXP_* filters select. Count them:
 #   e.g. python scripts/tas_experiment_runs.py --modes smart --datasets pistol --unlearnings NPO,DPO --models llama2-7b-chat --count
 #
-# After tasks finish, aggregate with scripts/eval_summary_table.py (reads
-# eval_summary.csv produced by eval_pipeline.ipynb).
+# After tasks finish, aggregate with scripts/eval_summary_table.py (reads eval_summary.csv produced by eval_pipeline.ipynb).
 
 # Config rule: Can use comma to separate values (e.g. NPO,DPO to run both).
-: "${EXP_MODES:=smart_fast_new}"     # random / brute / smart / smart_fast / greedy / eps_greedy / ucb / blank = all
+: "${EXP_MODES:=smart}"     # random / brute / smart / smart_fast / greedy / eps_greedy / ucb / smart_nocanon / blank = all
 : "${EXP_DATASETS:=tofu}"            # pistol / dusk / tofu / blank = both
-: "${EXP_UNLEARNINGS:=LUNAR}"             # NPO / DPO / LUNAR / blank = all
+: "${EXP_UNLEARNINGS:=}"             # NPO / DPO / LUNAR / blank = all
 : "${EXP_MODELS:=}"     # llama2-7b-chat / llama3-8b-instruct / gemma-7b-it / blank = all
 : "${EXP_SEEDS:=0}"                      # 0 / 1 / 2 / blank = all (brute is deterministic: use 0)
-: "${EXP_OUT_ROOT:=debug_search_2.2forget,debug_search_2forget}" # debug_search_2forget / debug_search_2.2forget / debug_search
+: "${EXP_OUT_ROOT:=debug_search}" # debug_search_2forget / debug_search_2.2forget / debug_search
 
 resolve_grid() {
     GRID_LUNAR=""; GRID_PISTOL=""
@@ -122,12 +120,6 @@ export EXP_OUT_ROOT="$TREE_ROOT"
 
 srun python -u -m run_attack --config config/tas.yaml ${RUNS[$SLURM_ARRAY_TASK_ID]}
 
-# Greedy baseline: regenerate the aggregate metrics table.
-if grep -q 'search_mode=greedy' <<<"${RUNS[$SLURM_ARRAY_TASK_ID]}"; then
-    python scripts/greedy_metrics_table.py \
-        --root "$TREE_ROOT/greedy_search" \
-        --out "$TREE_ROOT/greedy_metrics_table.md" || true
-fi
 
 OUT_FILE="${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out"
 if [ -n "$DEST" ] && [ -f "$OUT_FILE" ]; then
@@ -138,8 +130,9 @@ fi
 
 # Refresh grand table, scoped to whichever tree this run wrote into.
 TABLE_ROOTS=("$TREE_ROOT/smart_search" "$TREE_ROOT/smart_fast_search"
-             "$TREE_ROOT/smart_fast_new_search"
-             "$TREE_ROOT/random_search" "$TREE_ROOT/eps_greedy_search"
+             "$TREE_ROOT/smart_nocanon"
+             "$TREE_ROOT/random_search" "$TREE_ROOT/greedy_search"
+             "$TREE_ROOT/eps_greedy_search" 
              "$TREE_ROOT/ucb_search")
 TABLE_ARGS=()
 if [ "$TREE_ROOT" = "debug_search" ]; then
